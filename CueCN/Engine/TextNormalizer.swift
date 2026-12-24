@@ -26,7 +26,7 @@ enum TextNormalizer {
     private static let polyphoneAlternates: [String: [String]] = [
         "行": ["xin", "han"],
         "长": ["can", "zan"],
-        "重": ["zon", "con"],
+        "重": ["zong", "cong"],
         "率": ["lu", "suai"],
         "还": ["hai", "huan"],
         "得": ["de", "dei"],
@@ -61,8 +61,8 @@ enum TextNormalizer {
         "落": ["luo", "la", "lao"],
         "都": ["dou", "du"],
         "便": ["bian", "pian"],
-        "种": ["zon"],
-        "空": ["kon"],
+        "种": ["zong"],
+        "空": ["kong"],
         "分": ["fen"],
     ]
 
