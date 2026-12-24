@@ -7,8 +7,8 @@ options:
 settings:
   base:
     SWIFT_VERSION: "5.0"
-    MARKETING_VERSION: "1.0.1"
-    CURRENT_PROJECT_VERSION: "2"
+    MARKETING_VERSION: "1.1.0"
+    CURRENT_PROJECT_VERSION: "3"
     CODE_SIGN_STYLE: Automatic
     DEVELOPMENT_TEAM: ""
 targets:
@@ -31,7 +31,9 @@ targets:
           UIApplicationSupportsMultipleScenes: false
         UIBackgroundModes: [audio]
         CADisableMinimumFrameDurationOnPhone: true
-        NSMicrophoneUsageDescription: 用于实时监听口播声音以实现语音跟读滚动，所有语音均在 iPhone 本地识别，绝不上传云端。
+        NSCameraUsageDescription: 用于内置原画质 4K 相机录制口播视频，画面直存系统相册，绝不上传网络。
+        NSPhotoLibraryAddUsageDescription: 用于将内置原画质相机录制的 4K 视频直接保存到系统相册。
+        NSMicrophoneUsageDescription: 用于实时监听口播声音以实现语音跟读滚动及视频收音，所有语音均在 iPhone 本地识别，绝不上传云端。
         NSSpeechRecognitionUsageDescription: 用于在 iPhone 本地实时识别口播内容并同步台词进度。
         NSMotionUsageDescription: 用于识别横竖屏方向及可选的体感倾斜滚屏。
         NSLocalNetworkUsageDescription: 仅在你主动点击「电脑同步」时，用于从局域网电脑端提词板拉取口播文稿。

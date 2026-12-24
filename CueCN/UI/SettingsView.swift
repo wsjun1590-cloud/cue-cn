@@ -8,6 +8,30 @@ struct SettingsView: View {
     var body: some View {
         NavigationStack {
             Form {
+                Section {
+                    Toggle("默认直接进「内置 4K 相机模式」", isOn: $settings.preferBuiltInCamera)
+
+                    Picker("内置相机画质（SDR Rec.709）", selection: $settings.cameraQuality) {
+                        ForEach(CameraQuality.allCases) { q in
+                            Text(q.title).tag(q)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    Picker("视频编码", selection: $settings.cameraCodec) {
+                        ForEach(CameraCodec.allCases) { c in
+                            Text(c.title).tag(c)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+
+                    Toggle("前置成片水平镜像", isOn: $settings.mirrorFrontCamera)
+                } header: {
+                    Text("内置原画质相机（支持自由拖动/居中）")
+                } footer: {
+                    Text("调用 iPhone 硬件 4K 60fps Rec.709 SDR 原生管线直存相册（关闭 HDR、不压缩），提词框可在屏幕任意位置拖动、缩放和调透明度，并与语音跟读共用同一路麦克风零冲突。拍摄页顶部可随时一键切回「画中画」配合苹果原相机。")
+                }
+
                 Section("滚屏模式与速度（3 档）") {
                     Picker("默认模式", selection: $settings.mode) {
                         ForEach(FollowMode.allCases) { Text($0.title).tag($0) }

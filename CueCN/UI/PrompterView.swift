@@ -12,26 +12,39 @@ final class PrompterSession: ObservableObject {
 
 struct PrompterView: View {
     let script: Script
+    var onSwitchToBuiltInCamera: (() -> Void)? = nil
 
     @Environment(\.dismiss) private var dismiss
     @Environment(ScriptStore.self) private var store
     @StateObject private var session: PrompterSession
 
-    init(script: Script) {
+    init(script: Script, onSwitchToBuiltInCamera: (() -> Void)? = nil) {
         self.script = script
+        self.onSwitchToBuiltInCamera = onSwitchToBuiltInCamera
         _session = StateObject(wrappedValue: PrompterSession(script: script))
     }
 
     var body: some View {
         ZStack {
             Color.black.ignoresSafeArea()
-            PrompterScreen(engine: session.engine, showSettings: $session.showSettings, onRename: rename) {
+            PrompterScreen(
+                engine: session.engine,
+                showSettings: $session.showSettings,
+                onRename: rename,
+                onSwitchToBuiltInCamera: onSwitchToBuiltInCamera == nil ? nil : {
+                    session.engine.stop()
+                    DispatchQueue.main.asyncAfter(deadline: .now() + 0.2) {
+                        onSwitchToBuiltInCamera?()
+                    }
+                }
+            ) {
                 close()
             }
         }
         .preferredColorScheme(.dark)
         .statusBarHidden()
         .onAppear { session.engine.start() }
+        .onDisappear { session.engine.stop() }
         .sheet(isPresented: $session.showSettings) {
             SettingsView()
                 .presentationDetents([.large])
@@ -62,6 +75,7 @@ private struct PrompterScreen: View {
     @Bindable var engine: PrompterEngine
     @Binding var showSettings: Bool
     let onRename: (String) -> Void
+    let onSwitchToBuiltInCamera: (() -> Void)?
     let onClose: () -> Void
     @State private var renaming = false
     @Bindable private var settings = PrompterSettings.shared
@@ -179,6 +193,15 @@ private struct PrompterScreen: View {
                     BarItem(systemName: "gearshape", title: "设置")
                 }
                 .barSlot()
+
+                if let onSwitchToBuiltInCamera {
+                    Button {
+                        onSwitchToBuiltInCamera()
+                    } label: {
+                        BarItem(systemName: "video.fill", title: "4K直拍")
+                    }
+                    .barSlot()
+                }
 
                 Menu {
                     Picker("悬浮窗形态", selection: $settings.shape) {

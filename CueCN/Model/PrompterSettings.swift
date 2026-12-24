@@ -173,6 +173,16 @@ final class PrompterSettings {
     var serverURL: String { didSet { save("serverURL", serverURL) } }
     var autoOpenCameraOnFloat: Bool { didSet { save("autoOpenCameraOnFloat", autoOpenCameraOnFloat) } }
     var cameraShortcutName: String { didSet { save("cameraShortcutName", cameraShortcutName) } }
+    var cameraQuality: CameraQuality { didSet { save("cameraQuality", cameraQuality.rawValue) } }
+    var cameraCodec: CameraCodec { didSet { save("cameraCodec", cameraCodec.rawValue) } }
+    var mirrorFrontCamera: Bool { didSet { save("mirrorFrontCamera", mirrorFrontCamera) } }
+    var cameraCountdown: Int { didSet { save("cameraCountdown", cameraCountdown) } }
+    var overlayCenterX: Double { didSet { save("overlayCenterX", overlayCenterX) } }
+    var overlayCenterY: Double { didSet { save("overlayCenterY", overlayCenterY) } }
+    var overlayWidthFrac: Double { didSet { save("overlayWidthFrac", overlayWidthFrac) } }
+    var overlayHeight: Double { didSet { save("overlayHeight", overlayHeight) } }
+    var overlayOpacity: Double { didSet { save("overlayOpacity", overlayOpacity) } }
+    var preferBuiltInCamera: Bool { didSet { save("preferBuiltInCamera", preferBuiltInCamera) } }
 
     var fontSizePreset: FontSizePreset {
         get { FontSizePreset.nearest(to: fontSize) }
@@ -205,6 +215,16 @@ final class PrompterSettings {
         serverURL = d.string(forKey: "serverURL") ?? ""
         autoOpenCameraOnFloat = d.object(forKey: "autoOpenCameraOnFloat") as? Bool ?? true
         cameraShortcutName = d.string(forKey: "cameraShortcutName") ?? "打开相机"
+        cameraQuality = CameraQuality(rawValue: d.string(forKey: "cameraQuality") ?? "") ?? .uhd60
+        cameraCodec = CameraCodec(rawValue: d.string(forKey: "cameraCodec") ?? "") ?? .h264
+        mirrorFrontCamera = d.object(forKey: "mirrorFrontCamera") as? Bool ?? false
+        cameraCountdown = d.object(forKey: "cameraCountdown") as? Int ?? 0
+        overlayCenterX = d.object(forKey: "overlayCenterX") as? Double ?? 0.5
+        overlayCenterY = d.object(forKey: "overlayCenterY") as? Double ?? 0.28
+        overlayWidthFrac = d.object(forKey: "overlayWidthFrac") as? Double ?? 0.88
+        overlayHeight = d.object(forKey: "overlayHeight") as? Double ?? 190
+        overlayOpacity = d.object(forKey: "overlayOpacity") as? Double ?? 0.68
+        preferBuiltInCamera = d.object(forKey: "preferBuiltInCamera") as? Bool ?? true
     }
 
     private func save(_ key: String, _ value: Any) {

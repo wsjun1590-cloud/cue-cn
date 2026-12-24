@@ -1,4 +1,5 @@
 import CoreGraphics
+import CoreMedia
 import Foundation
 import Observation
 import QuartzCore
@@ -27,6 +28,11 @@ final class PrompterEngine {
     @ObservationIgnored let spoken: SpokenMarks
     @ObservationIgnored let pip = PiPController()
     @ObservationIgnored var onRedraw: (() -> Void)?
+    /// When set (e.g. in Built-In 4K Camera Mode), overrides the nominal canvas dimensions so the
+    /// freely resizable overlay wraps text crisply to its exact pixel size.
+    @ObservationIgnored var customCanvasSize: CGSize?
+    /// Background opacity for the prompter canvas (1.0 for PiP/standalone, translucent in Camera mode).
+    @ObservationIgnored var backgroundAlpha: CGFloat = 1.0
 
     @ObservationIgnored private let aligner: SpeechAligner
     @ObservationIgnored private let pointTracker: PointTracker
@@ -147,10 +153,12 @@ final class PrompterEngine {
 
     // MARK: - Lifecycle
 
-    func start() {
+    func start(externalAudio: Bool = false) {
         guard !started else { return }
         started = true
-        pip.setUp()
+        if !externalAudio {
+            pip.setUp()
+        }
         UIApplication.shared.isIdleTimerDisabled = true
         updateTilt()
 
@@ -188,14 +196,27 @@ final class PrompterEngine {
         lastTick = CACurrentMediaTime()
 
         Task { @MainActor in
-            let ok = await SpeechFollower.requestPermissions()
+            let ok: Bool
+            if externalAudio {
+                ok = await SpeechFollower.requestSpeechPermission()
+            } else {
+                ok = await SpeechFollower.requestPermissions()
+            }
             guard self.started else { return }
             if !ok {
                 self.problem = "请允许麦克风与语音识别权限以开启语音跟读"
                 if self.mode == .voice { self.mode = .auto }
             }
-            self.follower.start(recognize: ok && self.mode == .voice)
+            if externalAudio {
+                self.follower.startExternal(recognize: ok && self.mode == .voice)
+            } else {
+                self.follower.start(recognize: ok && self.mode == .voice)
+            }
         }
+    }
+
+    func feedExternalAudio(_ sampleBuffer: CMSampleBuffer) {
+        follower.feedExternalAudio(sampleBuffer)
     }
 
     func stop() {
@@ -389,6 +410,13 @@ final class PrompterEngine {
     private func jump(toWord w: Int, toast label: String?) {
         let clamped = min(max(0, w), doc.words.count)
         position = Double(clamped)
+        leadBase = position
+        leadPosition = position
+        scrollVelocity = 0
+        advances.removeAll()
+        if clamped == 0 {
+            spoken.clear(from: 0)
+        }
         aligner.move(toToken: doc.tokenIndex(forWord: clamped), hypothesisCount: hypCount)
         follower.updateContext(near: clamped)
         if let label { showToast(label) }
@@ -459,13 +487,15 @@ final class PrompterEngine {
     }
 
     private func geometry() -> Geometry {
-        var size = nominalCanvasSize
+        var size = customCanvasSize ?? nominalCanvasSize
         let win = pip.overlay.bounds.size
-        if pip.isActive, win.width >= 120, win.height >= 80 {
+        if customCanvasSize == nil, pip.isActive, win.width >= 120, win.height >= 80 {
             let turned = settings.shape == .landscape
             size = CGSize(width: (turned ? win.height : win.width).rounded(),
                           height: (turned ? win.width : win.height).rounded())
         }
+        size.width = max(120, size.width.rounded())
+        size.height = max(80, size.height.rounded())
         var scriptSize = size
         var pinnedRect = CGRect.zero
         if let strip = pinnedStripHeight {
@@ -717,6 +747,7 @@ final class PrompterEngine {
             size: g.size,
             scriptSize: g.scriptSize,
             pinnedRect: g.pinnedRect,
+            backgroundAlpha: backgroundAlpha,
             doc: doc,
             layout: layout,
             padX: g.padX,

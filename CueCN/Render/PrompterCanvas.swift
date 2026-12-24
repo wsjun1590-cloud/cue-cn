@@ -8,8 +8,8 @@ final class PrompterCanvasView: UIView {
 
     override init(frame: CGRect) {
         super.init(frame: frame)
-        backgroundColor = .black
-        isOpaque = true
+        backgroundColor = .clear
+        isOpaque = false
         contentMode = .redraw
         addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(pan(_:))))
         addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tap)))
@@ -45,14 +45,18 @@ final class PrompterCanvasView: UIView {
 /// so floating the prompter zooms out of exactly this card.
 struct PrompterCanvas: UIViewRepresentable {
     let engine: PrompterEngine
+    var includePiPSource: Bool = true
 
     func makeUIView(context: Context) -> UIView {
         let container = UIView()
-        container.backgroundColor = .black
-        let source = engine.pip.sourceView
-        source.frame = container.bounds
-        source.autoresizingMask = [.flexibleWidth, .flexibleHeight]
-        container.addSubview(source)
+        container.backgroundColor = includePiPSource ? .black : .clear
+        container.isOpaque = includePiPSource
+        if includePiPSource {
+            let source = engine.pip.sourceView
+            source.frame = container.bounds
+            source.autoresizingMask = [.flexibleWidth, .flexibleHeight]
+            container.addSubview(source)
+        }
 
         let canvas = PrompterCanvasView()
         canvas.engine = engine

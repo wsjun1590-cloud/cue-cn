@@ -1,13 +1,14 @@
 import AVFoundation
+import CoreMedia
 import QuartzCore
 import Speech
 
 /// Listens to the microphone and streams live Chinese/English transcripts on-device.
 ///
-/// Stability-hardened for iPhone Camera multitasking:
-/// - Uses standard `installTap` (never allocates on CoreAudio's real-time render thread).
-/// - Runs audio session recovery off the main thread on a serial queue so the UI never freezes.
-/// - Skips unnecessary custom LM compilation for Chinese scripts to save RAM alongside 4K Camera.
+/// Supports two audio sources:
+/// 1. Standalone `AVAudioEngine` (for PiP floating over Apple's native Camera app).
+/// 2. External `CMSampleBuffer` feed from `CameraRecorder` (for Built-In 4K Camera mode —
+///    one unified microphone stream feeds both video recording and Voice Scroll with zero conflict).
 final class SpeechFollower {
 
     enum Status: Equatable {
@@ -33,6 +34,7 @@ final class SpeechFollower {
 
     private var running = false
     private var recognizing = false
+    private var externalAudio = false
     private var recovering = false
     private var taskStarted = Date()
     private var lastResultAt = Date()
@@ -59,11 +61,15 @@ final class SpeechFollower {
     // MARK: - Permissions
 
     static func requestPermissions() async -> Bool {
-        let speech = await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
-            SFSpeechRecognizer.requestAuthorization { c.resume(returning: $0 == .authorized) }
-        }
+        let speech = await requestSpeechPermission()
         let mic = await AVAudioApplication.requestRecordPermission()
         return speech && mic
+    }
+
+    static func requestSpeechPermission() async -> Bool {
+        await withCheckedContinuation { (c: CheckedContinuation<Bool, Never>) in
+            SFSpeechRecognizer.requestAuthorization { c.resume(returning: $0 == .authorized) }
+        }
     }
 
     // MARK: - Script context & language
@@ -102,8 +108,6 @@ final class SpeechFollower {
         globalContext = doc.distinctiveWords(limit: 36)
         contextualStrings = globalContext + doc.upcomingContext(from: 0)
 
-        // Apple's SFCustomLanguageModelData compilation consumes heavy RAM/CPU and does not
-        // improve zh-CN; skip it for Chinese to keep memory headroom clean for 4K Camera.
         guard language == .english else {
             languageModel = nil
             modelKey = ""
@@ -169,9 +173,10 @@ final class SpeechFollower {
         }
     }
 
-    // MARK: - Running
+    // MARK: - Running (Standalone vs External Camera Audio)
 
     func start(recognize: Bool) {
+        externalAudio = false
         recognizing = recognize
         if running {
             if recognize && task == nil && live == nil { startTask() }
@@ -204,6 +209,53 @@ final class SpeechFollower {
         }
     }
 
+    /// Starts speech recognition fed externally by `CameraRecorder`'s unified `AVCaptureAudioDataOutput`.
+    func startExternal(recognize: Bool) {
+        externalAudio = true
+        recognizing = recognize
+        if running {
+            if recognize && task == nil && live == nil { startTask() }
+            if !recognize { stopTask() }
+            return
+        }
+        running = true
+        status = .listening
+        if recognize { startTask() }
+        housekeeping = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.tickHousekeeping()
+        }
+    }
+
+    /// Receives live microphone `CMSampleBuffer` directly from `CameraRecorder`.
+    func feedExternalAudio(_ sampleBuffer: CMSampleBuffer) {
+        guard running else { return }
+        lock.lock()
+        let req = request
+        let liveRecognizer = live
+        lock.unlock()
+
+        #if compiler(>=6.2)
+        if #available(iOS 26, macOS 26, *), let l = liveRecognizer as? LiveTranscriber {
+            if let pcm = Self.makePCMBuffer(from: sampleBuffer) {
+                l.append(pcm)
+            }
+        } else {
+            req?.appendAudioSampleBuffer(sampleBuffer)
+        }
+        #else
+        _ = liveRecognizer
+        req?.appendAudioSampleBuffer(sampleBuffer)
+        #endif
+
+        guard req != nil || liveRecognizer != nil else { return }
+        let now = CACurrentMediaTime()
+        if now - lastLevelDispatch < 0.065 { return }
+        lastLevelDispatch = now
+        if let level = Self.computeLevel(from: sampleBuffer) {
+            DispatchQueue.main.async { [weak self] in self?.onLevel?(level) }
+        }
+    }
+
     func setRecognizing(_ on: Bool) {
         guard on != recognizing else { return }
         recognizing = on
@@ -211,14 +263,17 @@ final class SpeechFollower {
     }
 
     func stop() {
+        let wasExternal = externalAudio
         running = false
         recognizing = false
+        externalAudio = false
         housekeeping?.invalidate()
         housekeeping = nil
         stopTask()
         observers.forEach(NotificationCenter.default.removeObserver)
         observers = []
         status = .idle
+        guard !wasExternal else { return }
         audioQueue.async { [weak self] in
             guard let self else { return }
             self.engine.inputNode.removeTap(onBus: 0)
@@ -243,6 +298,72 @@ final class SpeechFollower {
         startTask()
     }
 
+    // MARK: - CMSampleBuffer helpers (for unified Camera audio feed)
+
+    private static func makePCMBuffer(from sampleBuffer: CMSampleBuffer) -> AVAudioPCMBuffer? {
+        guard let desc = CMSampleBufferGetFormatDescription(sampleBuffer) else { return nil }
+        let numSamples = CMSampleBufferGetNumSamples(sampleBuffer)
+        guard numSamples > 0 else { return nil }
+        let format = AVAudioFormat(cmAudioFormatDescription: desc)
+        guard let pcm = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(numSamples)) else {
+            return nil
+        }
+        pcm.frameLength = AVAudioFrameCount(numSamples)
+        let status = CMSampleBufferCopyPCMDataIntoAudioBufferList(
+            sampleBuffer,
+            at: 0,
+            frameCount: Int32(numSamples),
+            into: pcm.mutableAudioBufferList
+        )
+        return status == noErr ? pcm : nil
+    }
+
+    private static func computeLevel(from sampleBuffer: CMSampleBuffer) -> Float? {
+        guard let desc = CMSampleBufferGetFormatDescription(sampleBuffer),
+              let asbdPtr = CMAudioFormatDescriptionGetStreamBasicDescription(desc) else { return nil }
+        let asbd = asbdPtr.pointee
+        guard let block = CMSampleBufferGetDataBuffer(sampleBuffer) else { return nil }
+        var length = 0
+        var dataPtr: UnsafeMutablePointer<Int8>?
+        guard CMBlockBufferGetDataPointer(block, atOffset: 0, lengthAtOffsetOut: nil,
+                                          totalLengthOut: &length, dataPointerOut: &dataPtr) == kCMBlockBufferNoErr,
+              let rawPtr = dataPtr, length > 0 else { return nil }
+
+        let isFloat = (asbd.mFormatFlags & kAudioFormatFlagIsFloat) != 0
+        var rms: Float = 0
+        if isFloat && asbd.mBitsPerChannel == 32 {
+            let count = length / MemoryLayout<Float>.size
+            guard count > 0 else { return nil }
+            let samples = rawPtr.withMemoryRebound(to: Float.self, capacity: count) { $0 }
+            var sum: Float = 0
+            var n = 0
+            for i in stride(from: 0, to: count, by: 4) {
+                let v = samples[i]
+                sum += v * v
+                n += 1
+            }
+            rms = sqrt(sum / Float(max(1, n)))
+        } else if asbd.mBitsPerChannel == 16 {
+            let count = length / MemoryLayout<Int16>.size
+            guard count > 0 else { return nil }
+            let samples = rawPtr.withMemoryRebound(to: Int16.self, capacity: count) { $0 }
+            var sum: Float = 0
+            var n = 0
+            for i in stride(from: 0, to: count, by: 4) {
+                let v = Float(samples[i]) / 32768.0
+                sum += v * v
+                n += 1
+            }
+            rms = sqrt(sum / Float(max(1, n)))
+        } else {
+            return nil
+        }
+        let db = 20 * log10(max(rms, 1e-6))
+        return min(1, max(0, (db + 65) / 50))
+    }
+
+    // MARK: - Standalone AVAudioEngine (PiP mode)
+
     private func configureSession() throws {
         #if os(iOS)
         let session = AVAudioSession.sharedInstance()
@@ -253,8 +374,6 @@ final class SpeechFollower {
         try session.setActive(true)
         #endif
     }
-
-    // MARK: Staying alive in background over Camera
 
     private var keepAlive: AVAudioPlayer?
 
@@ -291,8 +410,6 @@ final class SpeechFollower {
             throw NSError(domain: "CueCN", code: 1)
         }
         input.removeTap(onBus: 0)
-        // Standard tap avoids allocating memory on CoreAudio's real-time render thread
-        // while still delivering ~21 ms low-latency chunks at 48 kHz.
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
             self?.consume(buffer)
         }
@@ -317,7 +434,6 @@ final class SpeechFollower {
         req?.append(buffer)
         #endif
 
-        // Throttle main-thread RMS meter updates to ~15 Hz to keep CPU & UI cool.
         guard req != nil || liveRecognizer != nil else { return }
         let now = CACurrentMediaTime()
         if now - lastLevelDispatch < 0.065 { return }
@@ -333,6 +449,8 @@ final class SpeechFollower {
         let level = min(1, max(0, (db + 65) / 50))
         DispatchQueue.main.async { [weak self] in self?.onLevel?(level) }
     }
+
+    // MARK: - Recognition tasks
 
     private func startTask() {
         #if compiler(>=6.2)
@@ -472,20 +590,22 @@ final class SpeechFollower {
 
     private func tickHousekeeping() {
         guard running else { return }
-        audioQueue.async { [weak self] in
-            guard let self else { return }
-            self.startKeepAlive()
-            if !self.engine.isRunning {
-                let now = Date().timeIntervalSinceReferenceDate
-                if now - self.lastMicRetry > 1.5 {
-                    self.lastMicRetry = now
-                    self.recoverOnAudioQueue()
+        if !externalAudio {
+            audioQueue.async { [weak self] in
+                guard let self else { return }
+                self.startKeepAlive()
+                if !self.engine.isRunning {
+                    let now = Date().timeIntervalSinceReferenceDate
+                    if now - self.lastMicRetry > 1.5 {
+                        self.lastMicRetry = now
+                        self.recoverOnAudioQueue()
+                    }
                 }
             }
         }
         guard recognizing else { return }
         if live != nil { return }
-        if task == nil && engine.isRunning { startTask(); return }
+        if task == nil && (externalAudio || engine.isRunning) { startTask(); return }
         let age = Date().timeIntervalSince(taskStarted)
         let quiet = Date().timeIntervalSince(lastResultAt)
         let tokenCap = language == .chinese ? 240 : 160
@@ -500,7 +620,8 @@ final class SpeechFollower {
         let nc = NotificationCenter.default
         let session = AVAudioSession.sharedInstance()
         observers.append(nc.addObserver(forName: AVAudioSession.interruptionNotification, object: session, queue: .main) { [weak self] note in
-            guard let self, let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+            guard let self, !self.externalAudio,
+                  let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
                   let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
             let reason = (note.userInfo?[AVAudioSessionInterruptionReasonKey] as? UInt).map(String.init) ?? "-"
             CueLog.write("audio interruption \(type == .began ? "began" : "ended") reason \(reason) engine \(self.engine.isRunning)")
@@ -511,10 +632,11 @@ final class SpeechFollower {
             }
         })
         observers.append(nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: session, queue: .main) { [weak self] _ in
-            self?.scheduleRecover()
+            guard let self, !self.externalAudio else { return }
+            self.scheduleRecover()
         })
         observers.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: session, queue: .main) { [weak self] note in
-            guard let self else { return }
+            guard let self, !self.externalAudio else { return }
             let reason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt).map(String.init) ?? "-"
             CueLog.write("route change reason \(reason) engine \(self.engine.isRunning)")
             guard self.running, !self.engine.isRunning else { return }
@@ -522,22 +644,23 @@ final class SpeechFollower {
         })
         #endif
         observers.append(NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
-            CueLog.write("engine configuration change, running \(self?.engine.isRunning ?? false)")
-            self?.scheduleRecover()
+            guard let self, !self.externalAudio else { return }
+            CueLog.write("engine configuration change, running \(self.engine.isRunning)")
+            self.scheduleRecover()
         })
     }
 
     private var lastMicRetry: Double = 0
 
     private func scheduleRecover() {
-        guard running else { return }
+        guard running, !externalAudio else { return }
         audioQueue.async { [weak self] in
             self?.recoverOnAudioQueue()
         }
     }
 
     private func recoverOnAudioQueue() {
-        guard !recovering else { return }
+        guard !recovering, !externalAudio else { return }
         recovering = true
         defer { recovering = false }
         startKeepAlive()

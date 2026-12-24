@@ -25,6 +25,7 @@ final class PiPOverlayView: UIView {
         let (f, turn) = content()
         guard let f else { return }
         let screen = turn == 0 ? f.size : CGSize(width: f.size.height, height: f.size.width)
+        guard bounds.width > 0, bounds.height > 0, screen.width > 0, screen.height > 0 else { return }
         // Fit the frame into the window (they share a shape, so this fills it).
         let s = min(bounds.width / screen.width, bounds.height / screen.height)
         ctx.translateBy(x: (bounds.width - screen.width * s) / 2, y: (bounds.height - screen.height * s) / 2)

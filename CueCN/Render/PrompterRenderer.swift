@@ -14,6 +14,7 @@ struct PrompterFrame {
     var size: CGSize
     var scriptSize: CGSize
     var pinnedRect: CGRect
+    var backgroundAlpha: CGFloat = 1.0
     var doc: ScriptDocument
     var layout: PrompterLayout
     var padX: CGFloat
@@ -48,8 +49,14 @@ enum PrompterRenderer {
     static func draw(_ f: PrompterFrame, in ctx: CGContext) {
         let W = f.size.width, H = f.size.height
         ctx.saveGState()
-        ctx.setFillColor(background)
-        ctx.fill(CGRect(x: 0, y: 0, width: W, height: H))
+        if f.backgroundAlpha < 0.99 {
+            ctx.clear(CGRect(x: 0, y: 0, width: W, height: H))
+            ctx.setFillColor(CGColor(red: 0, green: 0, blue: 0, alpha: f.backgroundAlpha))
+            ctx.fill(CGRect(x: 0, y: 0, width: W, height: H))
+        } else {
+            ctx.setFillColor(background)
+            ctx.fill(CGRect(x: 0, y: 0, width: W, height: H))
+        }
         ctx.textMatrix = CGAffineTransform(scaleX: 1, y: -1)
 
         if let pl = f.pointsLayout {
@@ -115,8 +122,10 @@ enum PrompterRenderer {
             li += 1
         }
 
-        let fadeEnd = f.readingLineY - L.lineHeight * PrompterEngine.readingBand / 2 - 2
-        fadeTop(ctx, from: areaTop, to: max(areaTop + 1, fadeEnd), width: W)
+        if f.backgroundAlpha >= 0.99 {
+            let fadeEnd = f.readingLineY - L.lineHeight * PrompterEngine.readingBand / 2 - 2
+            fadeTop(ctx, from: areaTop, to: max(areaTop + 1, fadeEnd), width: W)
+        }
 
         // Subtle gold eye-anchor bar on the left edge of the active reading line.
         let barH = L.lineHeight * 0.62

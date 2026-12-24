@@ -1,9 +1,16 @@
 import SwiftUI
 
+private struct ActivePromptTarget: Identifiable {
+    let id = UUID()
+    let script: Script
+    var useBuiltInCamera: Bool
+}
+
 struct LibraryView: View {
     @Environment(ScriptStore.self) private var store
+    @Bindable private var settings = PrompterSettings.shared
     @State private var path: [UUID] = []
-    @State private var prompting: Script?
+    @State private var activeTarget: ActivePromptTarget?
     @State private var showSettings = false
     @State private var showLanSync = false
     @State private var renamingID: UUID?
@@ -17,10 +24,10 @@ struct LibraryView: View {
                             ScriptRow(script: script)
                             Spacer(minLength: 0)
                             Button {
-                                prompting = script
+                                openPrompter(script, builtInCamera: settings.preferBuiltInCamera)
                             } label: {
-                                Image(systemName: "play.fill")
-                                    .font(.system(size: 17, weight: .bold))
+                                Image(systemName: settings.preferBuiltInCamera ? "video.fill" : "play.fill")
+                                    .font(.system(size: 16, weight: .bold))
                                     .foregroundStyle(.black)
                                     .frame(width: 44, height: 44)
                                     .background(Color.cueAccent, in: Circle())
@@ -31,6 +38,17 @@ struct LibraryView: View {
                     }
                     .contextMenu {
                         Button {
+                            openPrompter(script, builtInCamera: true)
+                        } label: {
+                            Label("内置 4K 相机拍摄（可自由拖动）", systemImage: "video.fill")
+                        }
+                        Button {
+                            openPrompter(script, builtInCamera: false)
+                        } label: {
+                            Label("画中画悬浮（配苹果原相机）", systemImage: "pip.enter")
+                        }
+                        Divider()
+                        Button {
                             renamingID = script.id
                         } label: {
                             Label("重命名", systemImage: "pencil")
@@ -38,11 +56,18 @@ struct LibraryView: View {
                     }
                     .swipeActions(edge: .leading) {
                         Button {
-                            prompting = script
+                            openPrompter(script, builtInCamera: true)
                         } label: {
-                            Label("开拍", systemImage: "play.fill")
+                            Label("4K直拍", systemImage: "video.fill")
                         }
                         .tint(.cueAccent)
+
+                        Button {
+                            openPrompter(script, builtInCamera: false)
+                        } label: {
+                            Label("画中画", systemImage: "pip.enter")
+                        }
+                        .tint(.blue)
                     }
                 }
                 .onDelete { offsets in
@@ -57,7 +82,7 @@ struct LibraryView: View {
                     ContentUnavailableView {
                         Label("还没有口播文稿", systemImage: "text.alignleft")
                     } description: {
-                        Text("点击下方「粘贴开拍」或「新建」开始录制。")
+                        Text("点击下方「粘贴」或「新建」开始录制。")
                     }
                 }
             }
@@ -102,7 +127,8 @@ struct LibraryView: View {
                         let text = strings.joined(separator: "\n\n")
                         Task { @MainActor in
                             guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
-                            prompting = store.create(body: text)
+                            let s = store.create(body: text)
+                            openPrompter(s, builtInCamera: settings.preferBuiltInCamera)
                         }
                     }
                     .buttonBorderShape(.capsule)
@@ -115,12 +141,14 @@ struct LibraryView: View {
             }
             .navigationDestination(for: UUID.self) { id in
                 ScriptEditorView(scriptID: id) { script in
-                    prompting = script
+                    openPrompter(script, builtInCamera: settings.preferBuiltInCamera)
                 }
             }
         }
-        .fullScreenCover(item: $prompting) { script in
-            PrompterView(script: script)
+        .fullScreenCover(item: $activeTarget) { target in
+            PrompterHostView(script: target.script, initialBuiltInCamera: target.useBuiltInCamera) {
+                activeTarget = nil
+            }
         }
         .sheet(isPresented: $showSettings) {
             SettingsView()
@@ -128,7 +156,7 @@ struct LibraryView: View {
         .sheet(isPresented: $showLanSync) {
             LanSyncView { imported in
                 showLanSync = false
-                prompting = imported
+                openPrompter(imported, builtInCamera: settings.preferBuiltInCamera)
             }
         }
         .renameAlert(isPresented: Binding(get: { renamingID != nil }, set: { if !$0 { renamingID = nil } }),
@@ -140,11 +168,46 @@ struct LibraryView: View {
         }
         #if DEBUG
         .onAppear {
-            if CommandLine.arguments.contains("-demoPrompter"), prompting == nil {
-                prompting = store.sorted.first
+            if CommandLine.arguments.contains("-demoPrompter"), activeTarget == nil, let first = store.sorted.first {
+                openPrompter(first, builtInCamera: false)
             }
         }
         #endif
+    }
+
+    private func openPrompter(_ script: Script, builtInCamera: Bool) {
+        activeTarget = ActivePromptTarget(script: script, useBuiltInCamera: builtInCamera)
+    }
+}
+
+private struct PrompterHostView: View {
+    let script: Script
+    let onDismissAll: () -> Void
+    @State private var useBuiltInCamera: Bool
+
+    init(script: Script, initialBuiltInCamera: Bool, onDismissAll: @escaping () -> Void) {
+        self.script = script
+        self.onDismissAll = onDismissAll
+        _useBuiltInCamera = State(initialValue: initialBuiltInCamera)
+    }
+
+    var body: some View {
+        ZStack {
+            if useBuiltInCamera {
+                CameraPrompterView(
+                    script: script,
+                    onSwitchToPiP: { useBuiltInCamera = false },
+                    onCloseAll: onDismissAll
+                )
+                .id("camera-\(script.id)")
+            } else {
+                PrompterView(
+                    script: script,
+                    onSwitchToBuiltInCamera: { useBuiltInCamera = true }
+                )
+                .id("pip-\(script.id)")
+            }
+        }
     }
 }
 
