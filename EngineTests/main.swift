@@ -1,0 +1,211 @@
+import Foundation
+
+// Simulates Chinese & English readers with noisy speech recognition and verifies alignment accuracy.
+// Build & run on macOS:
+//   swiftc -O -o /tmp/cuecn-tests \
+//     CueCN/Engine/TextNormalizer.swift CueCN/Engine/ScriptDocument.swift \
+//     CueCN/Engine/SpeechAligner.swift CueCN/Engine/VoiceCommands.swift \
+//     CueCN/Engine/PointTracker.swift EngineTests/main.swift && /tmp/cuecn-tests
+
+var failures = 0
+func check(_ cond: Bool, _ msg: String) {
+    if !cond {
+        print("FAIL: \(msg)")
+        failures += 1
+    }
+}
+
+struct RNG: RandomNumberGenerator {
+    var state: UInt64
+    mutating func next() -> UInt64 {
+        state ^= state << 13; state ^= state >> 7; state ^= state << 17
+        return state
+    }
+}
+
+// MARK: - 1. Chinese + Mixed Normalization & Pinyin Homophones
+
+print("== Chinese Normalization & Homophones ==")
+check(TextNormalizer.tokens("60秒", chineseNumbers: true) == ["六", "十", "秒"], "60秒 normalization")
+check(TextNormalizer.tokens("2026年", chineseNumbers: true) == ["二", "零", "二", "六", "年"], "2026年 normalization")
+check(TextNormalizer.tokens("50%", chineseNumbers: true) == ["百", "分", "之", "五", "十"], "50% CN normalization")
+check(TextNormalizer.tokens("3.5倍", chineseNumbers: true) == ["三", "点", "五", "倍"], "3.5倍 normalization")
+check(TextNormalizer.tokens("OpenAI的GPT-5", chineseNumbers: true) == ["openai", "的", "gpt", "五"], "Mixed CN/EN normalization")
+
+for (a, b) in [("力", "利"), ("芯", "新"), ("型", "心"), ("生", "身"), ("算", "蒜"), ("智", "治")] {
+    let pa = TextNormalizer.phonetic(a)
+    let pb = TextNormalizer.phonetic(b)
+    print("  pinyin \(a)=\(pa)  \(b)=\(pb)")
+    check(!pa.isEmpty && pa == pb, "Homophone mismatch: \(a)(\(pa)) vs \(b)(\(pb))")
+}
+
+// MARK: - 2. Chinese Punctuation Gluing & Space Preservation
+
+print("\n== Chinese ScriptDocument Segmentation ==")
+let sampleMix = "兄弟们，今天聊“算力”和 OpenAI！"
+let mixDoc = ScriptDocument(text: sampleMix)
+let displayTexts = mixDoc.words.map(\.text)
+print("  words: \(displayTexts)")
+check(mixDoc.isChinese, "mixDoc should detect Chinese")
+check(displayTexts.contains("们，"), "Closing comma must glue onto 们")
+check(displayTexts.contains("“算"), "Opening quote must glue onto 算")
+check(displayTexts.contains("力”"), "Closing quote must glue onto 力")
+check(displayTexts.contains("OpenAI！"), "Closing exclamation must glue onto OpenAI")
+check(mixDoc.words[1].spaceBefore == false, "No space between adjacent Chinese chars")
+if let openaiIdx = mixDoc.words.firstIndex(where: { $0.text.hasPrefix("OpenAI") }) {
+    check(mixDoc.words[openaiIdx].spaceBefore == true, "Preserve explicit space before OpenAI")
+}
+
+// MARK: - 3. Chinese Voice Following Simulation
+
+let chineseScript = """
+兄弟们，OpenAI 刚发布面向金融机构的最新智能助手，自测准确率超过百分之五十。很多人还在吵这东西准不准，其实完全看浅了。
+
+你想啊，过去华尔街和国内大机构最值钱的是什么？是研报速度、信息差，还有分析师熬夜扒财报的人力壁垒。现在当头部机构都在同一分钟把同一份财报喂给 AI 助手，全市场得出结论的速度会被压缩到几十秒。
+
+这就很有意思了：以前拼的是谁先算出答案，以后大家几乎同时算出一样的答案，信息差直接归零。更要命的是，当所有模型都给出类似买卖信号，市场共识瞬间拥挤，行情波动和踩踏反而会比以前更猛。
+
+说实在的，未来真正值钱的早就不只是算数和整理材料的能力，而是你在共识还没形成之前，敢不敢做出逆向判断的独立思考。
+"""
+
+let cnHomophones: [String: [String]] = [
+    "金": ["今", "斤"], "融": ["容", "荣"], "机": ["基", "积"], "构": ["够", "购"],
+    "准": ["转"], "确": ["却"], "率": ["律"], "壁": ["闭", "毕"], "垒": ["累", "类"],
+    "财": ["才", "材"], "报": ["爆", "抱"], "模": ["莫", "磨"], "型": ["行", "心", "新"],
+    "信": ["新", "心"], "息": ["西", "希"], "差": ["查", "插"], "共": ["供", "工"],
+    "识": ["时", "实"], "算": ["蒜"], "力": ["利", "立"], "独": ["读", "毒"],
+]
+let cnNoise = ["嗯", "呃", "那个", "就是", "然后"]
+
+struct Spoken { let tokens: [String]; let truePos: Int }
+
+func simulateChinese(_ doc: ScriptDocument, rng: inout RNG, errorRate: Double, skipSentence: Bool, restart: Bool) -> [Spoken] {
+    var out: [Spoken] = []
+    var w = 0
+    let starts = Set(doc.sentenceStarts)
+    while w < doc.words.count {
+        if skipSentence, starts.contains(w), w > 30, Double.random(in: 0..<1, using: &rng) < 0.05 {
+            w = doc.nextSentenceStart(after: w)
+            continue
+        }
+        if restart, !starts.contains(w), Double.random(in: 0..<1, using: &rng) < 0.008 {
+            let s = doc.sentenceStart(containing: w)
+            if w - s >= 6 {
+                out.append(Spoken(tokens: ["嗯"], truePos: doc.tokenIndex(forWord: w)))
+                w = s
+                continue
+            }
+        }
+        let word = doc.words[w]
+        let toks = Array(doc.tokens[word.tokenRange])
+        let truePos = word.tokenRange.upperBound
+        let r = Double.random(in: 0..<1, using: &rng)
+        if toks.isEmpty {
+            w += 1
+            continue
+        }
+        if r < errorRate * 0.55, let first = toks.first, let subs = cnHomophones[first] {
+            var replaced = toks
+            replaced[0] = subs.randomElement(using: &rng)!
+            out.append(Spoken(tokens: replaced, truePos: truePos))
+        } else if r < errorRate * 0.8 {
+            // Dropped character
+        } else if r < errorRate {
+            out.append(Spoken(tokens: toks, truePos: truePos))
+            let extra = TextNormalizer.tokens(cnNoise.randomElement(using: &rng)!, chineseNumbers: true)
+            out.append(Spoken(tokens: extra, truePos: truePos))
+        } else {
+            out.append(Spoken(tokens: toks, truePos: truePos))
+        }
+        w += 1
+    }
+    return out
+}
+
+func runChineseTest(name: String, seed: UInt64, errorRate: Double, skip: Bool, restart: Bool) -> (within3Pct: Double, endPos: Int, total: Int) {
+    var rng = RNG(state: seed)
+    let doc = ScriptDocument(text: chineseScript)
+    let aligner = SpeechAligner(doc: doc)
+    let stream = simulateChinese(doc, rng: &rng, errorRate: errorRate, skipSentence: skip, restart: restart)
+    var hyp: [String] = []
+    var updates = 0, within3 = 0, bigErr = 0
+    for s in stream {
+        hyp.append(contentsOf: s.tokens)
+        aligner.update(hypothesis: hyp)
+        if hyp.count > 120 && Int.random(in: 0..<12, using: &rng) == 0 {
+            hyp = []
+            aligner.newUtterance()
+        }
+        let err = abs(s.truePos - aligner.position)
+        updates += 1
+        if err <= 3 { within3 += 1 }
+        if err > 15 { bigErr += 1 }
+    }
+    let pct = 100.0 * Double(within3) / Double(max(1, updates))
+    print("  \(name.padding(toLength: 30, withPad: " ", startingAt: 0)) ±3: \(String(format: "%.1f%%", pct))  off>15: \(bigErr)  end: \(aligner.position)/\(doc.tokens.count)")
+    return (pct, aligner.position, doc.tokens.count)
+}
+
+print("\n== Chinese Voice Follow Accuracy ==")
+for seed: UInt64 in [1, 42, 2026] {
+    let r = runChineseTest(name: "CN clean seed \(seed)", seed: seed, errorRate: 0.0, skip: false, restart: false)
+    check(r.within3Pct >= 99.0 && r.endPos >= r.total - 2, "CN clean read degraded on seed \(seed)")
+}
+for seed: UInt64 in [1, 42, 2026] {
+    let r = runChineseTest(name: "CN 10% homophone+noise \(seed)", seed: seed, errorRate: 0.10, skip: false, restart: false)
+    check(r.within3Pct >= 90.0 && r.endPos >= r.total - 4, "CN 10% noise degraded on seed \(seed)")
+}
+do {
+    let r = runChineseTest(name: "CN 15% noise+skip+restart", seed: 7, errorRate: 0.15, skip: true, restart: true)
+    check(r.endPos >= r.total - 6, "CN skip+restart did not reach end")
+}
+
+// MARK: - 4. Chinese Voice Commands & In-Script Guard
+
+print("\n== Chinese Voice Commands ==")
+let cmdDoc = ScriptDocument(text: "今天测试一下暂停提词会不会误触，下面继续正常讲解。")
+let phrases: [(String, VoiceCommand?)] = [
+    ("好的回到顶部", .top),
+    ("重来一句", .backSentence),
+    ("回退两行", .backLines(2)),
+    ("下一句", .nextSentence),
+    ("暂停提词", .pause),
+    ("继续提词", .resume),
+]
+for (p, expected) in phrases {
+    let hyp = TextNormalizer.tokens(p, chineseNumbers: true)
+    let m = VoiceCommands.find(in: hyp, from: 0)
+    print("  \"\(p)\" → \(m?.command.label ?? "none")")
+    check(m?.command == expected, "Command mismatch for \(p)")
+}
+let pauseTokens = TextNormalizer.tokens("暂停提词", chineseNumbers: true)
+check(VoiceCommands.phrase(pauseTokens, appearsIn: cmdDoc, near: 4), "In-script command guard failed for Chinese")
+
+// MARK: - 5. Chinese Talking Points
+
+print("\n== Chinese Talking Points ==")
+let cnPoints = PointTracker(points: ["原相机画质零损耗", "语音跟读支持同音字容错", "字体和滚速各三档直切"])
+var ptHyp: [String] = []
+for s in ["我们先看原相机画质完全没有损耗", "接着聊聊语音跟读同音字容错能力", "最后字体和滚速都可以三档直切"] {
+    ptHyp += TextNormalizer.tokens(s, chineseNumbers: true)
+    cnPoints.update(hypothesis: ptHyp)
+    print("  \"\(s)\" → 要点 \(cnPoints.current + 1)")
+}
+check(cnPoints.current == 2, "Chinese PointTracker should reach point 3")
+
+// MARK: - 6. English Regression Sanity Check
+
+print("\n== English Regression Sanity ==")
+check(TextNormalizer.tokens("70,000", chineseNumbers: false) == ["seventy", "thousand"], "EN 70,000 regression")
+check(TextNormalizer.tokens("50%", chineseNumbers: false) == ["fifty", "percent"], "EN 50% regression")
+let enDoc = ScriptDocument(text: "Hi! This is Cue, a teleprompter that floats over your camera and follows your voice cleanly.")
+let enAlign = SpeechAligner(doc: enDoc)
+var enHyp: [String] = []
+for w in enDoc.words {
+    enHyp += TextNormalizer.tokens(forWord: w.text, chineseNumbers: false)
+    enAlign.update(hypothesis: enHyp)
+}
+check(enAlign.position == enDoc.tokens.count, "EN clean read regression: \(enAlign.position)/\(enDoc.tokens.count)")
+
+print("\n=== SUMMARY: \(failures == 0 ? "ALL PASSED" : "\(failures) FAILED") ===")
+if failures > 0 { exit(1) }

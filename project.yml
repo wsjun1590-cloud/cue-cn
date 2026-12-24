@@ -1,0 +1,53 @@
+name: CueCN
+options:
+  bundleIdPrefix: com.wsjun
+  deploymentTarget:
+    iOS: "17.0"
+  createIntermediateGroups: true
+settings:
+  base:
+    SWIFT_VERSION: "5.0"
+    MARKETING_VERSION: "1.0.0"
+    CURRENT_PROJECT_VERSION: "1"
+    CODE_SIGN_STYLE: Automatic
+    DEVELOPMENT_TEAM: ""
+targets:
+  CueCN:
+    type: application
+    platform: iOS
+    sources:
+      - path: CueCN
+    info:
+      path: CueCN/Info.plist
+      properties:
+        CFBundleDisplayName: 灵动提词
+        CFBundleDevelopmentRegion: zh_CN
+        CFBundleLocalizations: [zh-Hans, en]
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        UILaunchScreen:
+          UIColorName: ""
+        UIApplicationSceneManifest:
+          UIApplicationSupportsMultipleScenes: false
+        UIBackgroundModes: [audio]
+        CADisableMinimumFrameDurationOnPhone: true
+        NSMicrophoneUsageDescription: 用于实时监听口播声音以实现语音跟读滚动，所有语音均在 iPhone 本地识别，绝不上传云端。
+        NSSpeechRecognitionUsageDescription: 用于在 iPhone 本地实时识别口播内容并同步台词进度。
+        NSMotionUsageDescription: 用于识别横竖屏方向及可选的体感倾斜滚屏。
+        NSLocalNetworkUsageDescription: 仅在你主动点击「电脑同步」时，用于从局域网电脑端提词板拉取口播文稿。
+        NSAppTransportSecurity:
+          NSAllowsLocalNetworking: true
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+        UISupportedInterfaceOrientations~ipad:
+          - UIInterfaceOrientationPortrait
+          - UIInterfaceOrientationPortraitUpsideDown
+          - UIInterfaceOrientationLandscapeLeft
+          - UIInterfaceOrientationLandscapeRight
+        UIRequiresFullScreen: false
+        ITSAppUsesNonExemptEncryption: false
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: com.wsjun.cuecn
+        TARGETED_DEVICE_FAMILY: "1,2"
+        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ENABLE_PREVIEWS: YES

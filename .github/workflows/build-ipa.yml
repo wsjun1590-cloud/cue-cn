@@ -1,0 +1,87 @@
+name: Build Unsigned IPA
+
+on:
+  push:
+    branches: [main]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      bundle_id:
+        description: "Optional custom Bundle ID (leave blank for default com.wsjun.cuecn)"
+        required: false
+        default: ""
+
+permissions:
+  contents: write
+
+jobs:
+  test-and-build-ipa:
+    runs-on: macos-latest
+    timeout-minutes: 30
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Show Xcode & Swift version
+        run: |
+          xcodebuild -version
+          swiftc --version
+
+      - name: Run Chinese & English voice alignment tests
+        run: |
+          swiftc -O -o "$RUNNER_TEMP/cuecn-tests" \
+            CueCN/Engine/TextNormalizer.swift \
+            CueCN/Engine/ScriptDocument.swift \
+            CueCN/Engine/SpeechAligner.swift \
+            CueCN/Engine/VoiceCommands.swift \
+            CueCN/Engine/PointTracker.swift \
+            EngineTests/main.swift
+          "$RUNNER_TEMP/cuecn-tests"
+
+      - name: Generate Xcode project via XcodeGen
+        run: |
+          if ! command -v xcodegen >/dev/null 2>&1; then
+            brew install xcodegen
+          fi
+          if [ -n "${{ github.event.inputs.bundle_id }}" ]; then
+            sed -i '' "s/PRODUCT_BUNDLE_IDENTIFIER: .*/PRODUCT_BUNDLE_IDENTIFIER: ${{ github.event.inputs.bundle_id }}/" project.yml
+          fi
+          xcodegen generate
+
+      - name: Build unsigned iOS device app (.app)
+        run: |
+          xcodebuild \
+            -project CueCN.xcodeproj \
+            -scheme CueCN \
+            -configuration Release \
+            -sdk iphoneos \
+            -destination 'generic/platform=iOS' \
+            CODE_SIGN_IDENTITY="" \
+            CODE_SIGNING_REQUIRED=NO \
+            CODE_SIGNING_ALLOWED=NO \
+            -derivedDataPath build \
+            build
+
+      - name: Package unsigned .ipa for Sideloadly / SideStore
+        run: |
+          APP_PATH="build/Build/Products/Release-iphoneos/CueCN.app"
+          test -d "$APP_PATH"
+          rm -rf dist CueCN-unsigned.ipa
+          mkdir -p dist/Payload
+          cp -R "$APP_PATH" dist/Payload/CueCN.app
+          (cd dist && zip -qry ../CueCN-unsigned.ipa Payload)
+          ls -lh CueCN-unsigned.ipa
+
+      - name: Upload unsigned IPA artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: CueCN-unsigned-ipa
+          path: CueCN-unsigned.ipa
+          retention-days: 90
+
+      - name: Attach IPA to GitHub Release (on v* tag)
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: CueCN-unsigned.ipa
