@@ -101,6 +101,14 @@ enum PrompterRenderer {
 
         let fadeEnd = f.readingLineY - L.lineHeight * PrompterEngine.readingBand / 2 - 2
         fadeTop(ctx, from: areaTop, to: max(areaTop + 1, fadeEnd), width: W)
+
+        // Subtle gold eye-anchor bar on the left edge of the active reading line.
+        let barH = L.lineHeight * 0.62
+        let barY = max(areaTop + 2, f.readingLineY + (L.lineHeight - barH) / 2)
+        let barRect = CGRect(x: 4, y: barY, width: 3, height: barH)
+        ctx.setFillColor(accent)
+        ctx.addPath(CGPath(roundedRect: barRect, cornerWidth: 1.5, cornerHeight: 1.5, transform: nil))
+        ctx.fillPath()
         ctx.restoreGState()
     }
 

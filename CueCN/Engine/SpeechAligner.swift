@@ -133,9 +133,7 @@ final class SpeechAligner {
         let aCJK = TextNormalizer.isCJKToken(a)
         let bCJK = TextNormalizer.isCJKToken(b)
         if aCJK && bCJK {
-            if !ap.isEmpty && ap == bp { return 0.85 }
-            if ap.count >= 3 && bp.count >= 3 && TextNormalizer.editSimilarity(ap, bp) >= 0.72 { return 0.55 }
-            return 0
+            return TextNormalizer.chinesePhoneticSimilarity(a, ap, b, bp)
         }
         if aCJK != bCJK { return 0 }
         if ap.count >= 2 && ap == bp { return a.first == b.first ? 0.85 : 0.75 }
@@ -345,8 +343,9 @@ final class SpeechAligner {
     private func isDistinctiveNearPosition(_ t: Int) -> Bool {
         guard t >= 0, t < doc.tokens.count, doc.weights[t] >= 0.8 else { return false }
         let word = doc.tokens[t]
-        let qualifying = TextNormalizer.isCJKToken(word) ? (doc.weights[t] >= 0.88) : (word.count >= 5)
-        guard qualifying else { return false }
+        // For Chinese, require >=2 matched characters to jump ahead so a single stray syllable
+        // never prematurely flips the page ("不说不翻"). Only long English words qualify alone.
+        guard !TextNormalizer.isCJKToken(word), word.count >= 5 else { return false }
         let lo = max(0, position - 10), hi = min(doc.tokens.count, position + 40)
         var n = 0
         for i in lo..<hi where doc.tokens[i] == word { n += 1 }

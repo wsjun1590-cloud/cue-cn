@@ -27,6 +27,7 @@ struct RNG: RandomNumberGenerator {
 
 print("== Chinese Normalization & Homophones ==")
 check(TextNormalizer.tokens("60秒", chineseNumbers: true) == ["六", "十", "秒"], "60秒 normalization")
+check(TextNormalizer.tokens("12个月", chineseNumbers: true) == ["十", "二", "个", "月"], "12个月 normalization")
 check(TextNormalizer.tokens("2026年", chineseNumbers: true) == ["二", "零", "二", "六", "年"], "2026年 normalization")
 check(TextNormalizer.tokens("50%", chineseNumbers: true) == ["百", "分", "之", "五", "十"], "50% CN normalization")
 check(TextNormalizer.tokens("3.5倍", chineseNumbers: true) == ["三", "点", "五", "倍"], "3.5倍 normalization")
@@ -38,6 +39,11 @@ for (a, b) in [("力", "利"), ("芯", "新"), ("型", "心"), ("生", "身"), (
     print("  pinyin \(a)=\(pa)  \(b)=\(pb)")
     check(!pa.isEmpty && pa == pb, "Homophone mismatch: \(a)(\(pa)) vs \(b)(\(pb))")
 }
+// Polyphone & Southern Mandarin l/n tolerance
+check(TextNormalizer.chinesePhoneticSimilarity("行", TextNormalizer.phonetic("行"), "航", TextNormalizer.phonetic("航")) >= 0.8, "Polyphone 行/航")
+check(TextNormalizer.chinesePhoneticSimilarity("长", TextNormalizer.phonetic("长"), "章", TextNormalizer.phonetic("章")) >= 0.8, "Polyphone 长/章")
+check(TextNormalizer.chinesePhoneticSimilarity("重", TextNormalizer.phonetic("重"), "充", TextNormalizer.phonetic("充")) >= 0.8, "Polyphone 重/充")
+check(TextNormalizer.chinesePhoneticSimilarity("蓝", TextNormalizer.phonetic("蓝"), "南", TextNormalizer.phonetic("南")) >= 0.7, "l/n tolerance 蓝/南")
 
 // MARK: - 2. Chinese Punctuation Gluing & Space Preservation
 
@@ -158,6 +164,40 @@ for seed: UInt64 in [1, 42, 2026] {
 do {
     let r = runChineseTest(name: "CN 15% noise+skip+restart", seed: 7, errorRate: 0.15, skip: true, restart: true)
     check(r.endPos >= r.total - 6, "CN skip+restart did not reach end")
+}
+
+// MARK: - 3b. Strict "不说不翻 / 闲聊不跳" stability test
+
+print("\n== Strict Zero-Drift & Off-Script Guard ==")
+do {
+    let doc = ScriptDocument(text: chineseScript)
+    let aligner = SpeechAligner(doc: doc)
+    // Read first sentence cleanly
+    let s1End = doc.nextSentenceStart(after: 0)
+    var hyp: [String] = []
+    for w in 0..<s1End {
+        hyp.append(contentsOf: doc.tokens[doc.words[w].tokenRange])
+        aligner.update(hypothesis: hyp)
+    }
+    let posAfterS1 = aligner.position
+    // Now user pauses and talks off-script / says a single stray word from later
+    let offScript = TextNormalizer.tokens("等一下我喝口水刚才那个灯有点暗算了重拍吧不对接着来", chineseNumbers: true)
+    for tok in offScript {
+        hyp.append(tok)
+        aligner.update(hypothesis: hyp)
+    }
+    print("  pos after sentence 1: \(posAfterS1), after off-script chatter: \(aligner.position)")
+    check(aligner.position == posAfterS1, "Must NOT advance during off-script speech (moved \(posAfterS1) -> \(aligner.position))")
+
+    // Now user resumes reading sentence 2 -> must smoothly advance through sentence 2
+    let s2End = doc.nextSentenceStart(after: s1End)
+    for w in s1End..<s2End {
+        hyp.append(contentsOf: doc.tokens[doc.words[w].tokenRange])
+        aligner.update(hypothesis: hyp)
+    }
+    let targetAfterS2 = doc.tokenIndex(forWord: s2End)
+    print("  after resuming sentence 2: \(aligner.position)/\(targetAfterS2)")
+    check(abs(aligner.position - targetAfterS2) <= 2, "Must resume cleanly on sentence 2")
 }
 
 // MARK: - 4. Chinese Voice Commands & In-Script Guard

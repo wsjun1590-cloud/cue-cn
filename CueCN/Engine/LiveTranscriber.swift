@@ -31,7 +31,7 @@ final class LiveTranscriber {
     private var ignoreBefore: CMTime = .zero
 
     /// Sets up the on-device model (downloading it once if needed) and starts listening for audio.
-    func start(language: SpeechLanguage, contextualStrings: [String]) async throws {
+    func start(language: SpeechLanguage, contextualStrings: [String], onDownloading: (() -> Void)? = nil) async throws {
         self.language = language
         guard let locale = await SpeechTranscriber.supportedLocale(equivalentTo: Locale(identifier: language.rawValue)) else {
             throw NSError(domain: "CueCN", code: 2, userInfo: [NSLocalizedDescriptionKey: "当前语言暂不支持 SpeechAnalyzer"])
@@ -41,6 +41,7 @@ final class LiveTranscriber {
                                   reportingOptions: [.volatileResults, .fastResults],
                                   attributeOptions: [])
         if let request = try await AssetInventory.assetInstallationRequest(supporting: [t]) {
+            onDownloading?()
             try await request.downloadAndInstall()
         }
         guard let format = await SpeechAnalyzer.bestAvailableAudioFormat(compatibleWith: [t]) else {

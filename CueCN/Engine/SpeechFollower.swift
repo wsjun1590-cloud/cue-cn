@@ -355,8 +355,9 @@ final class SpeechFollower {
         var sum: Float = 0
         for i in stride(from: 0, to: n, by: 4) { sum += ch[i] * ch[i] }
         let rms = sqrt(sum / Float((n + 3) / 4))
+        // Map -65 dB...-15 dB to 0...1 so normal speaking 1–1.5m from a tripod registers cleanly.
         let db = 20 * log10(max(rms, 1e-6))
-        let level = min(1, max(0, (db + 55) / 45))
+        let level = min(1, max(0, (db + 65) / 50))
         DispatchQueue.main.async { [weak self] in self?.onLevel?(level) }
     }
 
@@ -390,7 +391,13 @@ final class SpeechFollower {
         let lang = language
         Task { @MainActor [weak self] in
             do {
-                try await l.start(language: lang, contextualStrings: words)
+                try await l.start(language: lang, contextualStrings: words, onDownloading: { [weak self] in
+                    DispatchQueue.main.async {
+                        self?.status = .unavailable("首次使用正在下载离线中文语音模型，请保持联网稍候…")
+                    }
+                })
+                guard let self, self.running, self.recognizing else { return }
+                self.status = .listening
             } catch {
                 guard let self else { return }
                 self.lock.withLock {

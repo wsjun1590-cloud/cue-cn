@@ -54,6 +54,7 @@ final class PrompterEngine {
     @ObservationIgnored private var lastPiPFrame: CFTimeInterval = 0
     @ObservationIgnored private var lastHeard: CFTimeInterval = 0
     @ObservationIgnored private var lastVoice: CFTimeInterval = 0
+    @ObservationIgnored private var lastAdvanceAt: CFTimeInterval = 0
     @ObservationIgnored private var hypCount0 = 0
     @ObservationIgnored private var leadPosition: Double = 0
     @ObservationIgnored private var leadBase: Double = 0
@@ -96,8 +97,9 @@ final class PrompterEngine {
         follower.onLevel = { [weak self] l in
             guard let self else { return }
             self.level = l > self.level ? self.level * 0.3 + l * 0.7 : self.level * 0.85 + l * 0.15
-            if l > 0.35 { self.lastHeard = CACurrentMediaTime() }
-            if l > 0.2 { self.lastVoice = CACurrentMediaTime() }
+            // Tripod filming is often 1–1.5m away, so use sensitive voice-activity thresholds.
+            if l > 0.22 { self.lastHeard = CACurrentMediaTime() }
+            if l > 0.12 { self.lastVoice = CACurrentMediaTime() }
         }
         follower.onStatus = { [weak self] status in
             guard let self else { return }
@@ -239,7 +241,9 @@ final class PrompterEngine {
         hypCount = hyp.count
 
         let now = CACurrentMediaTime()
-        if now - lastVoice > 2 {
+        // Only suppress stray single-token hallucinations in prolonged true silence;
+        // never drop real multi-word/multi-char phrases spoken calmly from tripod distance.
+        if now - lastVoice > 3.5 && (hyp.count - hypCount0) <= 1 {
             hypCount0 = hyp.count
             commandBase = hyp.count
             pending = nil
@@ -274,6 +278,7 @@ final class PrompterEngine {
         if pointsLayout != .only, aligner.update(hypothesis: hyp) {
             let old = position
             position = Double(aligner.wordPosition)
+            lastAdvanceAt = now
             follower.updateContext(near: Int(position))
             let maxStep: Double = doc.isChinese ? 8 : 4
             if position > old && position - old <= maxStep {
@@ -452,6 +457,10 @@ final class PrompterEngine {
         return contentY - layout.lineHeight * Self.readingBand / 2 - (g.readingLineY - g.scriptTop)
     }
 
+    /// Conservative latency compensation in Voice mode ("说完才翻，不说绝对不动"):
+    /// - Only nudges slightly ahead while the aligner is actively matching script words (`lastAdvanceAt`).
+    /// - Never crosses onto the next line prematurely unless the current line is essentially finished;
+    ///   when you pause speaking, `leadPosition` snaps back to `position` so the text never creeps.
     private func updateLead(now: CFTimeInterval, dt: Double) {
         let p = position
         if p < leadBase || mode != .voice || isPaused || dragging || tiltWasMoving {
@@ -460,15 +469,30 @@ final class PrompterEngine {
             return
         }
         leadBase = p
-        var rate: Double = doc.isChinese ? 5.5 : 2.5
+        let activelyMatching = (now - lastAdvanceAt) < 0.45 && (now - lastHeard) < 0.4
+        guard activelyMatching else {
+            leadPosition = p
+            return
+        }
+        var rate: Double = doc.isChinese ? 5.2 : 2.5
         if let a = advances.first, let b = advances.last, b.t - a.t >= 1 {
             let raw = (b.w - a.w) / (b.t - a.t)
-            rate = doc.isChinese ? min(9.5, max(2.5, raw)) : min(4.5, max(1.2, raw))
+            rate = doc.isChinese ? min(8.5, max(2.5, raw)) : min(4.5, max(1.2, raw))
         }
-        let talking = now - lastHeard < 0.35
-        let maxLead = doc.isChinese ? min(2.8, max(1.0, rate * 0.4)) : min(1.0, max(0.5, rate * 0.4))
-        if talking { leadPosition += rate * dt }
-        leadPosition = min(max(leadPosition, p), p + maxLead, Double(doc.words.count))
+        let maxLead: Double = doc.isChinese ? 1.1 : min(1.0, max(0.5, rate * 0.35))
+        leadPosition += rate * dt
+        var capped = min(max(leadPosition, p), p + maxLead, Double(doc.words.count))
+        // Do not flip to the next visual line until the speaker has actually reached the last word
+        // of the current line (or crossed into the next line).
+        if let layout, !layout.lines.isEmpty {
+            let curWord = max(0, min(doc.words.count - 1, Int(p)))
+            let curLineIdx = layout.lineIndex(forWord: curWord)
+            let lineEnd = layout.lines[curLineIdx].end
+            if curWord < lineEnd - 1 {
+                capped = min(capped, Double(lineEnd - 1))
+            }
+        }
+        leadPosition = capped
     }
 
     func tickFromDisplay() { tick() }

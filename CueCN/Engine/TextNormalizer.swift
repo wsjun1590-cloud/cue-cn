@@ -1,28 +1,69 @@
 import Foundation
 
 /// Turns script text and recognizer output into the same comparable token stream.
-/// Supports both Chinese (character-level with pinyin homophone folding + Chinese number spelling)
-/// and English (word-level with English phonetic key + English number spelling), plus mixed scripts.
+/// Supports Chinese (character-level with polyphone-aware pinyin homophone folding + Chinese number spelling),
+/// English (word-level with English phonetic key + English number spelling), and mixed scripts.
 enum TextNormalizer {
 
     static let fillers: Set<String> = [
-        // English hesitation fillers
         "um", "uh", "uhm", "umm", "erm", "er", "hmm", "mm", "ah", "eh",
-        // Chinese pure hesitation fillers (kept narrow so real words in scripts stay matchable)
         "嗯", "呃", "额", "唉",
     ]
 
     static let stopwords: Set<String> = [
-        // English stopwords
         "a", "an", "the", "and", "or", "but", "so", "of", "to", "in", "on", "at", "for", "with", "is", "it",
         "its", "be", "are", "was", "were", "i", "you", "we", "they", "he", "she", "this", "that", "these",
         "those", "my", "your", "our", "me", "do", "does", "did", "not", "no", "yes", "as", "by", "from",
         "if", "then", "just", "like", "have", "has", "had", "will", "can", "all", "what", "which", "who",
         "how", "about", "up", "out", "there", "here", "them", "their", "im", "youre", "dont", "thats",
-        // Chinese high-frequency function particles / pronouns
         "的", "了", "呢", "啊", "吧", "嘛", "呀", "哦", "着", "过", "地", "得",
         "就", "都", "也", "很", "在", "是", "这", "那", "我", "你", "他", "她", "它",
         "们", "一", "个", "有", "和", "与", "把", "被", "给", "让", "从", "到", "里",
+    ]
+
+    /// Common Chinese polyphones mapped to normalized fuzzy-pinyin alternatives so homophone
+    /// mismatches like "银行/银航", "成长/成章", "重复/充复", "效率/效律" still align cleanly.
+    private static let polyphoneAlternates: [String: [String]] = [
+        "行": ["xin", "han"],
+        "长": ["can", "zan"],
+        "重": ["zon", "con"],
+        "率": ["lu", "suai"],
+        "还": ["hai", "huan"],
+        "得": ["de", "dei"],
+        "地": ["di", "de"],
+        "了": ["le", "liao"],
+        "着": ["ze", "zao", "zuo"],
+        "乐": ["le", "yue"],
+        "调": ["diao", "tiao"],
+        "降": ["jian", "xian"],
+        "差": ["ca", "cai", "ci"],
+        "传": ["cuan", "zuan"],
+        "转": ["zuan"],
+        "数": ["su"],
+        "发": ["fa"],
+        "为": ["wei"],
+        "和": ["he", "huo"],
+        "应": ["yin"],
+        "当": ["dan"],
+        "量": ["lian"],
+        "模": ["mo", "mu"],
+        "度": ["du", "duo"],
+        "藏": ["can", "zan"],
+        "角": ["jiao", "jue"],
+        "校": ["xiao", "jiao"],
+        "参": ["can", "sen"],
+        "解": ["jie", "xie"],
+        "露": ["lu", "lou"],
+        "薄": ["bao", "bo"],
+        "血": ["xue", "xie"],
+        "给": ["gei", "ji"],
+        "没": ["mei", "mo"],
+        "落": ["luo", "la", "lao"],
+        "都": ["dou", "du"],
+        "便": ["bian", "pian"],
+        "种": ["zon"],
+        "空": ["kon"],
+        "分": ["fen"],
     ]
 
     private static let ordinals: [String: String] = [
@@ -69,7 +110,7 @@ enum TextNormalizer {
             || (0x3400...0x4DBF).contains(v)
             || (0x20000...0x2A6DF).contains(v)
             || (0xF900...0xFAFF).contains(v)
-            || v == 0x3007 // 〇
+            || v == 0x3007
     }
 
     static func isCJKToken(_ s: String) -> Bool {
@@ -82,8 +123,6 @@ enum TextNormalizer {
 
     // MARK: - Tokenization
 
-    /// Normalized match tokens for a whole string.
-    /// When `chineseNumbers` is nil, automatically uses Chinese number spelling if the string contains CJK.
     static func tokens(_ raw: String, chineseNumbers: Bool? = nil) -> [String] {
         let useCN = chineseNumbers ?? containsCJK(raw)
         var out: [String] = []
@@ -93,10 +132,6 @@ enum TextNormalizer {
         return out
     }
 
-    /// One display chunk or whitespace-delimited segment may expand into several tokens:
-    /// - Chinese characters each become 1 token ("算力" → ["算", "力"])
-    /// - Mixed runs split cleanly ("GPT-5" → ["gpt", "五"] in CN or ["gpt", "five"] in EN)
-    /// - Numbers expand symmetrically ("50%" → ["百", "分", "之", "五", "十"] in CN or ["fifty", "percent"] in EN)
     static func tokens(forWord word: String, chineseNumbers: Bool = false) -> [String] {
         var out: [String] = []
         var buffer = ""
@@ -191,9 +226,6 @@ enum TextNormalizer {
         return [folded]
     }
 
-    /// Expands Arabic numerals symmetrically for script and recognizer:
-    /// - English: "70000" → ["seventy", "thousand"], "3.5" → ["three", "point", "five"]
-    /// - Chinese: "60" → ["六", "十"], "2026" → ["二", "零", "二", "六"], "3.5" → ["三", "点", "五"]
     static func numberWords(_ s: String, chineseNumbers: Bool = false) -> [String] {
         lock.lock()
         if let cached = chineseNumbers ? numberCacheZH[s] : numberCacheEN[s] {
@@ -208,14 +240,13 @@ enum TextNormalizer {
 
         if chineseNumbers {
             if !digits.contains("."), digits.count == 4, let iv = Int(digits), (1900...2099).contains(iv) {
-                // Spoken years: "2026" → ["二", "零", "二", "六"]
                 result = digits.compactMap { cnDigits[$0] }
             } else if digits.contains("."), Double(digits) != nil, digits.count <= 15 {
                 let parts = digits.split(separator: ".", maxSplits: 1)
                 let intStr = String(parts[0])
                 let fracStr = parts.count > 1 ? String(parts[1]) : ""
                 if let iv = Int(intStr), let spelled = spellOutZH.string(from: NSNumber(value: iv)) {
-                    result.append(contentsOf: spelled.filter(isCJK).map { $0 == "〇" ? "零" : String($0) })
+                    result.append(contentsOf: normalizeSpelledChineseNumber(spelled, value: iv))
                 } else {
                     result.append(contentsOf: intStr.compactMap { cnDigits[$0] })
                 }
@@ -223,7 +254,7 @@ enum TextNormalizer {
                 result.append(contentsOf: fracStr.compactMap { cnDigits[$0] })
             } else if let iv = Int(digits), digits.count <= 12,
                       let spelled = spellOutZH.string(from: NSNumber(value: iv)) {
-                result = spelled.filter(isCJK).map { $0 == "〇" ? "零" : String($0) }
+                result = normalizeSpelledChineseNumber(spelled, value: iv)
             } else {
                 result = digits.compactMap { cnDigits[$0] }
             }
@@ -258,11 +289,17 @@ enum TextNormalizer {
         return result
     }
 
-    // MARK: - Phonetic keys (Chinese Pinyin + English sound-alike)
+    private static func normalizeSpelledChineseNumber(_ spelled: String, value: Int) -> [String] {
+        var chars = spelled.filter(isCJK).map { $0 == "〇" ? "零" : String($0) }
+        // Natural Chinese says "十二" instead of "一十二" for 10...19.
+        if (10...19).contains(value), chars.count >= 2, chars[0] == "一", chars[1] == "十" {
+            chars.removeFirst()
+        }
+        return chars
+    }
 
-    /// Compact sound-alike key:
-    /// - Chinese character → accent-forgiving tone-stripped pinyin ("算"→"suan", "力"/"利"→"li", "型"/"心"→"xin")
-    /// - English word → compact consonant skeleton ("light"/"lite"→"lt", "there"/"their"→"0r")
+    // MARK: - Phonetic keys (Chinese Pinyin + Polyphones + English)
+
     static func phonetic(_ token: String) -> String {
         if token.isEmpty { return token }
         if isCJKToken(token) {
@@ -270,6 +307,39 @@ enum TextNormalizer {
         }
         if token.first?.isNumber == true { return token }
         return englishPhonetic(token)
+    }
+
+    /// All normalized pinyin keys for a CJK character (including common polyphone readings).
+    static func chinesePinyinKeys(_ charStr: String, primary: String) -> [String] {
+        if let alts = polyphoneAlternates[charStr] {
+            if alts.contains(primary) { return alts }
+            return [primary] + alts
+        }
+        return [primary]
+    }
+
+    /// Compares two CJK characters by normalized pinyin (including polyphones and l/n Southern Mandarin tolerance).
+    static func chinesePhoneticSimilarity(_ a: String, _ ap: String, _ b: String, _ bp: String) -> Float {
+        let keysA = chinesePinyinKeys(a, primary: ap)
+        let keysB = chinesePinyinKeys(b, primary: bp)
+        for ka in keysA where !ka.isEmpty {
+            for kb in keysB where !kb.isEmpty {
+                if ka == kb { return 0.85 }
+            }
+        }
+        // Soft l/n initial swap tolerance (e.g. "蓝/南", "力/逆") scored lower than exact homophones.
+        for ka in keysA where ka.count >= 2 {
+            let fa = ka.first!
+            guard fa == "l" || fa == "n" else { continue }
+            let swapped = (fa == "l" ? "n" : "l") + ka.dropFirst()
+            for kb in keysB where kb == swapped {
+                return 0.72
+            }
+        }
+        if ap.count >= 3 && bp.count >= 3 && editSimilarity(ap, bp) >= 0.75 {
+            return 0.55
+        }
+        return 0
     }
 
     private static func chinesePinyinKey(_ charStr: String) -> String {
@@ -287,7 +357,6 @@ enum TextNormalizer {
             .filter(\.isLetter) ?? charStr
 
         var key = raw
-        // Gentle Mandarin fuzzy-pinyin folding (flat/retroflex & front/back nasal).
         if key.hasPrefix("zh") {
             key = "z" + key.dropFirst(2)
         } else if key.hasPrefix("ch") {
@@ -295,11 +364,7 @@ enum TextNormalizer {
         } else if key.hasPrefix("sh") {
             key = "s" + key.dropFirst(2)
         }
-        if key.hasSuffix("ang") {
-            key = String(key.dropLast())
-        } else if key.hasSuffix("eng") {
-            key = String(key.dropLast())
-        } else if key.hasSuffix("ing") {
+        if key.hasSuffix("ang") || key.hasSuffix("eng") || key.hasSuffix("ing") {
             key = String(key.dropLast())
         }
 
@@ -377,7 +442,6 @@ enum TextNormalizer {
         return String(out)
     }
 
-    /// Normalized similarity in 0...1 based on Levenshtein distance.
     static func editSimilarity(_ a: String, _ b: String) -> Float {
         if a == b { return 1 }
         let x = Array(a.utf8), y = Array(b.utf8)
