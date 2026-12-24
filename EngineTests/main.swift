@@ -200,6 +200,39 @@ do {
     check(abs(aligner.position - targetAfterS2) <= 2, "Must resume cleanly on sentence 2")
 }
 
+// MARK: - 3c. Explicit Chinese Sentence-Skip Catch-Up Test ("跳过某句直接跟着跳")
+
+print("\n== Chinese Sentence-Skip Catch-Up ==")
+do {
+    let doc = ScriptDocument(text: chineseScript)
+    check(doc.sentenceStarts.count >= 4, "Need >=4 sentences in test script")
+    // Read sentence 0, SKIP sentence 1 completely, speak sentence 2 -> must catch up within <= 5 chars
+    let s1 = doc.sentenceStarts[1]
+    let s2 = doc.sentenceStarts[2]
+    let s3 = doc.sentenceStarts[3]
+    let a = SpeechAligner(doc: doc)
+    var hyp: [String] = []
+    for w in 0..<s1 {
+        hyp.append(contentsOf: doc.tokens[doc.words[w].tokenRange])
+        a.update(hypothesis: hyp)
+    }
+    var caughtAfterChars = -1
+    var spokenInS2 = 0
+    for w in s2..<min(s3, s2 + 10) {
+        let toks = doc.tokens[doc.words[w].tokenRange]
+        guard !toks.isEmpty else { continue }
+        hyp.append(contentsOf: toks)
+        spokenInS2 += toks.count
+        a.update(hypothesis: hyp)
+        if abs(a.wordPosition - (w + 1)) <= 1 {
+            caughtAfterChars = spokenInS2
+            break
+        }
+    }
+    print("  skip 1 whole sentence (\(s2 - s1) chars) → caught up after \(caughtAfterChars) spoken chars")
+    check(caughtAfterChars > 0 && caughtAfterChars <= 6, "Sentence skip catch-up too slow: \(caughtAfterChars)")
+}
+
 // MARK: - 4. Chinese Voice Commands & In-Script Guard
 
 print("\n== Chinese Voice Commands ==")

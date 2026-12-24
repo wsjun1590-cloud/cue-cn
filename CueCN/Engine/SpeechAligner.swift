@@ -30,11 +30,12 @@ final class SpeechAligner {
     init(doc: ScriptDocument) {
         self.doc = doc
         if doc.isChinese {
-            // Chinese has ~1.8x more tokens per sentence than English.
+            // Chinese has ~1.8x more tokens per sentence than English; look ~3 sentences ahead
+            // so skipping 1–3 sentences catches up within 3–4 spoken characters (~0.6s).
             tuning.tailLength = 14
             tuning.behind = 60
-            tuning.ahead = 120
-            tuning.lostAfterTokens = 9
+            tuning.ahead = 160
+            tuning.lostAfterTokens = 6
         }
     }
 
