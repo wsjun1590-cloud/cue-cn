@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct SettingsView: View {
     @Bindable private var settings = PrompterSettings.shared
@@ -69,10 +70,27 @@ struct SettingsView: View {
                         ForEach(WindowShape.allCases) { Text($0.shortTitle).tag($0) }
                     }
                     .pickerStyle(.segmented)
+
+                    Toggle("点「悬浮提词」自动跳转原相机", isOn: $settings.autoOpenCameraOnFloat)
+
+                    if settings.autoOpenCameraOnFloat {
+                        HStack {
+                            Text("快捷指令名")
+                            Spacer()
+                            TextField("打开相机", text: $settings.cameraShortcutName)
+                                .multilineTextAlignment(.trailing)
+                                .foregroundStyle(.secondary)
+                        }
+                        Button {
+                            testOpenCameraShortcut()
+                        } label: {
+                            Label("测试跳转原相机", systemImage: "camera.viewfinder")
+                        }
+                    }
                 } header: {
-                    Text("原相机悬浮窗")
+                    Text("原相机悬浮窗与快捷跳转")
                 } footer: {
-                    Text("推荐「窄条」：悬浮后双指撑宽并拖到灵动岛/前置镜头正下方，打开 iPhone 原相机直接录制 4K 60fps，完全不损画质。若遇到原相机抢占麦克风，请在 iPhone「设置→相机→录制声音」中开启「允许音频播放」，或随时切「匀速滚屏」兜底。")
+                    Text("一键跳转配置（10秒完成）：打开 iPhone「快捷指令」App → 点右上角「+」→ 添加操作「打开 App」并选「相机」→ 顶部重命名为「\(settings.cameraShortcutName.isEmpty ? "打开相机" : settings.cameraShortcutName)」。之后点「悬浮提词」即自动切进原相机。")
                 }
 
                 Section {
@@ -93,6 +111,14 @@ struct SettingsView: View {
                 }
             }
         }
+    }
+
+    private func testOpenCameraShortcut() {
+        let name = settings.cameraShortcutName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty,
+              let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "shortcuts://run-shortcut?name=\(encoded)") else { return }
+        UIApplication.shared.open(url, options: [:], completionHandler: nil)
     }
 }
 

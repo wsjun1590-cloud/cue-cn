@@ -85,19 +85,23 @@ final class LiveTranscriber {
         lock.lock()
         let cont = continuation
         let format = analyzerFormat
-        lock.unlock()
-        guard let cont, let format else { return }
-
+        guard let cont, let format else {
+            lock.unlock()
+            return
+        }
         if converter == nil || converter?.inputFormat != buffer.format {
             converter = AVAudioConverter(from: buffer.format, to: format)
         }
-        guard let converter else { return }
+        let conv = converter
+        lock.unlock()
+        guard let conv else { return }
+
         let ratio = format.sampleRate / buffer.format.sampleRate
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 64)
         guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return }
         var supplied = false
         var error: NSError?
-        converter.convert(to: out, error: &error) { _, status in
+        conv.convert(to: out, error: &error) { _, status in
             if supplied {
                 status.pointee = .noDataNow
                 return nil
@@ -123,6 +127,7 @@ final class LiveTranscriber {
         continuation?.finish()
         continuation = nil
         analyzerFormat = nil
+        converter = nil
         lock.unlock()
         resultsTask?.cancel()
         resultsTask = nil

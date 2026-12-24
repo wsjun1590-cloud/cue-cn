@@ -78,7 +78,7 @@ final class SpeechAligner {
         }
 
         if best == nil, usable.count - lastMatchCount >= tuning.lostAfterTokens, tail.count >= 4 {
-            for c in doc.candidates(for: tail) {
+            for c in doc.candidates(for: tail, limit: 12) {
                 let clo = max(0, c - 4)
                 let chi = min(doc.tokens.count, c + tail.count + 14)
                 if clo >= lo && chi <= hi { continue }

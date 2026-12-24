@@ -65,6 +65,10 @@ final class PrompterEngine {
     @ObservationIgnored private var lastTiltStep: CFTimeInterval = 0
     @ObservationIgnored private var started = false
     @ObservationIgnored private var activeLanguage: SpeechLanguage
+    @ObservationIgnored private var pendingAutoOpenCamera = false
+    @ObservationIgnored private var appInBackground = false
+    @ObservationIgnored private var bgObservers: [NSObjectProtocol] = []
+    @ObservationIgnored private var lastWindowSize: CGSize = .zero
 
     init(script: Script) {
         title = script.displayTitle
@@ -123,8 +127,13 @@ final class PrompterEngine {
         pip.overlay.content = { [weak self] in (self?.currentFrame, self?.drawnTurn ?? 0) }
         pip.onSetPlaying = { [weak self] playing in self?.setPaused(!playing) }
         pip.onActiveChanged = { [weak self] active in
-            self?.isFloating = active
-            self?.dirty = true
+            guard let self else { return }
+            self.isFloating = active
+            self.dirty = true
+            if active && self.pendingAutoOpenCamera {
+                self.pendingAutoOpenCamera = false
+                self.openCameraViaShortcutAfterDelay()
+            }
         }
         pip.onPossibleChanged = { [weak self] possible in self?.canFloat = possible }
         pip.onRenderSize = { [weak self] size in
@@ -146,15 +155,33 @@ final class PrompterEngine {
         updateTilt()
 
         let link = CADisplayLink(target: DisplayLinkProxy(self), selector: #selector(DisplayLinkProxy.fire))
-        link.preferredFrameRateRange = CAFrameRateRange(minimum: 60, maximum: 120, preferred: 120)
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: 30, maximum: 60, preferred: 60)
         link.add(to: .main, forMode: .common)
         displayLink = link
 
+        let nc = NotificationCenter.default
+        bgObservers = [
+            nc.addObserver(forName: UIApplication.didEnterBackgroundNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.appInBackground = true
+                self?.displayLink?.isPaused = true
+            },
+            nc.addObserver(forName: UIApplication.willEnterForegroundNotification, object: nil, queue: .main) { [weak self] _ in
+                self?.appInBackground = false
+                self?.displayLink?.isPaused = false
+                self?.dirty = true
+            },
+        ]
+
+        // Background 30 fps fallback timer used only while floating in PiP over Camera.
         let t = DispatchSource.makeTimerSource(queue: .main)
-        t.schedule(deadline: .now(), repeating: .milliseconds(16), leeway: .milliseconds(1))
+        t.schedule(deadline: .now(), repeating: .milliseconds(33), leeway: .milliseconds(4))
         t.setEventHandler { [weak self] in
             guard let self else { return }
-            if CACurrentMediaTime() - self.lastTick > 0.014 { self.tick() }
+            if self.appInBackground && self.pip.isActive {
+                self.tick()
+            } else if CACurrentMediaTime() - self.lastTick > 0.05 {
+                self.tick()
+            }
         }
         t.resume()
         timer = t
@@ -174,6 +201,9 @@ final class PrompterEngine {
     func stop() {
         guard started else { return }
         started = false
+        pendingAutoOpenCamera = false
+        bgObservers.forEach(NotificationCenter.default.removeObserver)
+        bgObservers = []
         timer?.cancel()
         timer = nil
         displayLink?.invalidate()
@@ -187,7 +217,32 @@ final class PrompterEngine {
     // MARK: - Controls
 
     func float() {
-        if isFloating { pip.stop() } else { pip.start() }
+        if isFloating {
+            pendingAutoOpenCamera = false
+            pip.stop()
+        } else {
+            let shortcutName = settings.cameraShortcutName.trimmingCharacters(in: .whitespacesAndNewlines)
+            pendingAutoOpenCamera = settings.autoOpenCameraOnFloat && !shortcutName.isEmpty
+            pip.start()
+        }
+    }
+
+    func refreshNow() {
+        geometryKey = ""
+        dirty = true
+        DispatchQueue.main.async { [weak self] in
+            self?.tick()
+        }
+    }
+
+    private func openCameraViaShortcutAfterDelay() {
+        let name = settings.cameraShortcutName.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !name.isEmpty,
+              let encoded = name.addingPercentEncoding(withAllowedCharacters: .urlQueryAllowed),
+              let url = URL(string: "shortcuts://run-shortcut?name=\(encoded)") else { return }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+            UIApplication.shared.open(url, options: [:], completionHandler: nil)
+        }
     }
 
     func togglePause() { setPaused(!isPaused) }
@@ -521,7 +576,7 @@ final class PrompterEngine {
         if tiltOn != tiltWanted || (settings.shape == .landscape) != motionForSide { updateTilt() }
         let turn = settings.shape == .landscape ? tilt.side : 0
         if turn != drawnTurn { drawnTurn = turn; dirty = true }
-        if pip.isActive && now - lastPiPFrame > 0.1 { dirty = true }
+        if pip.isActive && now - lastPiPFrame > 0.5 { dirty = true }
 
         if !isPaused && !dragging {
             if pointsLayout == .only {
@@ -604,8 +659,12 @@ final class PrompterEngine {
         drawnLevel = glow
         let frame = makeFrame(g, layout, now: now)
         currentFrame = frame
-        onRedraw?()
-        pip.setWindowSize(nominalWindowSize)
+        if !appInBackground { onRedraw?() }
+        let winSize = nominalWindowSize
+        if winSize != lastWindowSize {
+            lastWindowSize = winSize
+            pip.setWindowSize(winSize)
+        }
         let aspect = Double(nominalCanvasSize.width / nominalCanvasSize.height)
         if abs(aspect - canvasAspect) > 0.001 { canvasAspect = aspect }
         if pip.overlayInstalled { pip.overlay.setNeedsDisplay() }

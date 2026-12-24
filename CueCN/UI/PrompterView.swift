@@ -93,11 +93,6 @@ private struct PrompterScreen: View {
         .padding(.horizontal, 16)
         .padding(.bottom, 6)
         .dynamicTypeSize(.xSmall ... .xLarge)
-        .animation(.snappy, value: engine.mode)
-        .animation(.snappy, value: settings.shape)
-        .animation(.snappy, value: settings.fontSizePreset)
-        .animation(.snappy, value: settings.scrollSpeedPreset)
-        .animation(.snappy, value: engine.isFloating)
         .sensoryFeedback(.selection, trigger: settings.mode)
         .sensoryFeedback(.selection, trigger: settings.shape)
         .sensoryFeedback(.selection, trigger: settings.fontSizePreset)
@@ -139,7 +134,10 @@ private struct PrompterScreen: View {
                     options: FontSizePreset.allCases.map { ($0, $0.title) },
                     selection: Binding(
                         get: { settings.fontSizePreset },
-                        set: { settings.fontSizePreset = $0 }
+                        set: {
+                            settings.fontSizePreset = $0
+                            engine.refreshNow()
+                        }
                     )
                 )
             }

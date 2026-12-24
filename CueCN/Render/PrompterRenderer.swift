@@ -83,16 +83,32 @@ enum PrompterRenderer {
             let line = L.lines[li]
             if line.y > bottomY { break }
             let screenY = areaTop + (line.y - f.scrollY)
+            // Run-length batch consecutive words with the same quantized opacity into 1-2 spans
+            // instead of allocating 20+ tiny NSAttributedStrings per Chinese line.
             let text = NSMutableAttributedString()
+            var runStr = ""
+            var runBucket = -1
+            func flushRun() {
+                guard !runStr.isEmpty else { return }
+                let alpha = runBucket <= 0 ? CGFloat(1) : (1 - dimBy * CGFloat(runBucket) / 20.0)
+                let color = runBucket <= 0 ? upcoming : white(alpha)
+                text.append(NSAttributedString(string: runStr, attributes: [fontKey: L.font, colorKey: color]))
+                runStr.removeAll(keepingCapacity: true)
+            }
             for w in line.first..<line.end {
                 let word = f.doc.words[w]
-                if w > line.first && word.spaceBefore {
-                    text.append(NSAttributedString(string: " ", attributes: [fontKey: L.font]))
-                }
                 let a = dimBy > 0 ? f.spoken.amount(w, now: f.now) : 0
-                let color = a > 0 ? white(1 - dimBy * a) : upcoming
-                text.append(NSAttributedString(string: word.text, attributes: [fontKey: L.font, colorKey: color]))
+                let bucket = a <= 0.01 ? 0 : (a >= 0.99 ? 20 : Int((a * 20).rounded()))
+                if bucket != runBucket {
+                    flushRun()
+                    runBucket = bucket
+                }
+                if w > line.first && word.spaceBefore {
+                    runStr.append(" ")
+                }
+                runStr.append(word.text)
             }
+            flushRun()
             let ctLine = CTLineCreateWithAttributedString(text)
             ctx.textPosition = CGPoint(x: f.padX, y: screenY + baselineOffset)
             CTLineDraw(ctLine, ctx)

@@ -1,12 +1,13 @@
 import AVFoundation
+import QuartzCore
 import Speech
 
 /// Listens to the microphone and streams live Chinese/English transcripts on-device.
 ///
-/// - Uses Apple's `SpeechAnalyzer` on iOS 26+ (lowest latency) and falls back automatically to
-///   `SFSpeechRecognizer` (on-device) on iOS 17–25.
-/// - Keeps a silent audio loop running so iOS doesn't freeze the floating PiP window over Camera,
-///   and automatically recovers microphone access after system audio interruptions.
+/// Stability-hardened for iPhone Camera multitasking:
+/// - Uses standard `installTap` (never allocates on CoreAudio's real-time render thread).
+/// - Runs audio session recovery off the main thread on a serial queue so the UI never freezes.
+/// - Skips unnecessary custom LM compilation for Chinese scripts to save RAM alongside 4K Camera.
 final class SpeechFollower {
 
     enum Status: Equatable {
@@ -25,15 +26,18 @@ final class SpeechFollower {
     private var recognizer: SFSpeechRecognizer? = SFSpeechRecognizer(locale: Locale(identifier: PrompterSettings.shared.language.rawValue))
     private let engine = AVAudioEngine()
     private let lock = NSLock()
+    private let audioQueue = DispatchQueue(label: "cuecn.audio.control", qos: .userInitiated)
     private var request: SFSpeechAudioBufferRecognitionRequest?
     private var task: SFSpeechRecognitionTask?
     private var generation = 0
 
     private var running = false
     private var recognizing = false
+    private var recovering = false
     private var taskStarted = Date()
     private var lastResultAt = Date()
     private var lastTokenCount = 0
+    private var lastLevelDispatch: CFTimeInterval = 0
     private var housekeeping: Timer?
     private var observers: [NSObjectProtocol] = []
 
@@ -95,9 +99,17 @@ final class SpeechFollower {
         self.recognizer = SFSpeechRecognizer(locale: Locale(identifier: language.rawValue))
         self.liveFailed = false
         contextWord = 0
-        globalContext = doc.distinctiveWords(limit: 40)
+        globalContext = doc.distinctiveWords(limit: 36)
         contextualStrings = globalContext + doc.upcomingContext(from: 0)
-        let sentences = doc.sentences(limit: 1500)
+
+        // Apple's SFCustomLanguageModelData compilation consumes heavy RAM/CPU and does not
+        // improve zh-CN; skip it for Chinese to keep memory headroom clean for 4K Camera.
+        guard language == .english else {
+            languageModel = nil
+            modelKey = ""
+            return
+        }
+        let sentences = doc.sentences(limit: 1200)
         guard !sentences.isEmpty else { return }
         var hasher = Hasher()
         hasher.combine(language.rawValue)
@@ -108,11 +120,13 @@ final class SpeechFollower {
         languageModel = nil
         if #available(iOS 17, macOS 14, *) {
             let langId = language.rawValue
-            Task { @MainActor [weak self] in
+            Task.detached(priority: .utility) { [weak self] in
                 let config = await Self.buildLanguageModel(sentences: sentences, key: key, localeIdentifier: langId)
-                guard let self, self.modelKey == key, let config else { return }
-                self.languageModel = config
-                if self.recognizing { self.restartWhenQuiet = true }
+                await MainActor.run {
+                    guard let self, self.modelKey == key, let config else { return }
+                    self.languageModel = config
+                    if self.recognizing { self.restartWhenQuiet = true }
+                }
             }
         }
     }
@@ -129,13 +143,13 @@ final class SpeechFollower {
         if fm.fileExists(atPath: lmURL.path) { return config }
 
         if let old = try? fm.contentsOfDirectory(at: dir, includingPropertiesForKeys: [.contentModificationDateKey]),
-           old.count > 18 {
+           old.count > 12 {
             let sorted = old.sorted {
                 let a = (try? $0.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                 let b = (try? $1.resourceValues(forKeys: [.contentModificationDateKey]).contentModificationDate) ?? .distantPast
                 return a < b
             }
-            for u in sorted.prefix(old.count - 12) { try? fm.removeItem(at: u) }
+            for u in sorted.prefix(old.count - 8) { try? fm.removeItem(at: u) }
         }
 
         let data = SFCustomLanguageModelData(locale: Locale(identifier: localeIdentifier),
@@ -151,7 +165,6 @@ final class SpeechFollower {
                                                                       configuration: config)
             return config
         } catch {
-            // Unsupported locale for custom LM (e.g. zh-CN on some iOS versions): gracefully rely on contextualStrings.
             return nil
         }
     }
@@ -165,20 +178,29 @@ final class SpeechFollower {
             if !recognize { stopTask() }
             return
         }
-        do {
-            try configureSession()
-            startKeepAlive()
-            try startEngine()
-            running = true
-            status = .listening
-            observeSystem()
-            if recognize { startTask() }
-            housekeeping = Timer.scheduledTimer(withTimeInterval: 0.5, repeats: true) { [weak self] _ in
-                self?.tickHousekeeping()
+        running = true
+        observeSystem()
+        housekeeping = Timer.scheduledTimer(withTimeInterval: 1.0, repeats: true) { [weak self] _ in
+            self?.tickHousekeeping()
+        }
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            do {
+                try self.configureSession()
+                self.startKeepAlive()
+                try self.startEngine()
+                DispatchQueue.main.async {
+                    guard self.running else { return }
+                    self.status = .listening
+                    if self.recognizing { self.startTask() }
+                }
+            } catch {
+                CueLog.write("mic start failed: \(error)")
+                DispatchQueue.main.async {
+                    guard self.running else { return }
+                    self.status = .unavailable("麦克风不可用，可先使用匀速滚屏")
+                }
             }
-        } catch {
-            CueLog.write("mic start failed: \(error)")
-            status = .unavailable("麦克风不可用，可先使用匀速滚屏")
         }
     }
 
@@ -189,25 +211,24 @@ final class SpeechFollower {
     }
 
     func stop() {
+        running = false
+        recognizing = false
         housekeeping?.invalidate()
         housekeeping = nil
         stopTask()
-        engine.inputNode.removeTap(onBus: 0)
-        if let old = sink {
-            engine.disconnectNodeInput(old)
-            engine.detach(old)
-            sink = nil
-        }
-        engine.stop()
-        keepAlive?.stop()
-        keepAlive = nil
         observers.forEach(NotificationCenter.default.removeObserver)
         observers = []
-        running = false
         status = .idle
-        #if os(iOS)
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
-        #endif
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            self.engine.inputNode.removeTap(onBus: 0)
+            self.engine.stop()
+            self.keepAlive?.stop()
+            self.keepAlive = nil
+            #if os(iOS)
+            try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            #endif
+        }
     }
 
     func restartTask() {
@@ -228,7 +249,7 @@ final class SpeechFollower {
         try session.setCategory(.playAndRecord, mode: .default,
                                 options: [.mixWithOthers, .defaultToSpeaker, .allowBluetoothA2DP])
         try? session.setPrefersNoInterruptionsFromSystemAlerts(true)
-        try? session.setPreferredIOBufferDuration(0.01)
+        try? session.setPreferredIOBufferDuration(0.02)
         try session.setActive(true)
         #endif
     }
@@ -270,28 +291,8 @@ final class SpeechFollower {
             throw NSError(domain: "CueCN", code: 1)
         }
         input.removeTap(onBus: 0)
-        if let old = sink {
-            engine.disconnectNodeInput(old)
-            engine.detach(old)
-            sink = nil
-        }
-        loggedChunk = false
-        if format.commonFormat == .pcmFormatFloat32, !format.isInterleaved,
-           let mono = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: format.sampleRate, channels: 1, interleaved: false) {
-            let s = makeSink(mono: mono, chunk: AVAudioFrameCount(format.sampleRate * 0.02))
-            engine.attach(s)
-            engine.connect(input, to: s, format: format)
-            engine.prepare()
-            do {
-                try engine.start()
-                sink = s
-                return
-            } catch {
-                CueLog.write("mic sink failed: \(error) — using tap")
-                engine.disconnectNodeInput(s)
-                engine.detach(s)
-            }
-        }
+        // Standard tap avoids allocating memory on CoreAudio's real-time render thread
+        // while still delivering ~21 ms low-latency chunks at 48 kHz.
         input.installTap(onBus: 0, bufferSize: 1024, format: format) { [weak self] buffer, _ in
             self?.consume(buffer)
         }
@@ -299,45 +300,12 @@ final class SpeechFollower {
         try engine.start()
     }
 
-    private var sink: AVAudioSinkNode?
-    private let micQueue = DispatchQueue(label: "cuecn.mic", qos: .userInteractive)
-
-    private func makeSink(mono: AVAudioFormat, chunk: AVAudioFrameCount) -> AVAudioSinkNode {
-        var pending: AVAudioPCMBuffer?
-        let queue = micQueue
-        return AVAudioSinkNode { [weak self] _, frames, list -> OSStatus in
-            let buffers = UnsafeMutableAudioBufferListPointer(UnsafeMutablePointer(mutating: list))
-            guard let src = buffers.first?.mData?.assumingMemoryBound(to: Float.self) else { return noErr }
-            let n = Int(frames)
-            var offset = 0
-            while offset < n {
-                if pending == nil { pending = AVAudioPCMBuffer(pcmFormat: mono, frameCapacity: chunk) }
-                guard let p = pending, let dst = p.floatChannelData?[0] else { return noErr }
-                let take = min(n - offset, Int(chunk - p.frameLength))
-                (dst + Int(p.frameLength)).update(from: src + offset, count: take)
-                p.frameLength += AVAudioFrameCount(take)
-                offset += take
-                if p.frameLength == chunk {
-                    pending = nil
-                    queue.async { self?.consume(p) }
-                }
-            }
-            return noErr
-        }
-    }
-
-    private var loggedChunk = false
-
     private func consume(_ buffer: AVAudioPCMBuffer) {
-        if !loggedChunk {
-            loggedChunk = true
-            let ms = Int(Double(buffer.frameLength) / buffer.format.sampleRate * 1000)
-            DispatchQueue.main.async { CueLog.write("mic chunks: \(ms) ms") }
-        }
         lock.lock()
         let req = request
         let liveRecognizer = live
         lock.unlock()
+
         #if compiler(>=6.2)
         if #available(iOS 26, macOS 26, *), let l = liveRecognizer as? LiveTranscriber {
             l.append(buffer)
@@ -349,13 +317,18 @@ final class SpeechFollower {
         req?.append(buffer)
         #endif
 
+        // Throttle main-thread RMS meter updates to ~15 Hz to keep CPU & UI cool.
+        guard req != nil || liveRecognizer != nil else { return }
+        let now = CACurrentMediaTime()
+        if now - lastLevelDispatch < 0.065 { return }
+        lastLevelDispatch = now
+
         guard let ch = buffer.floatChannelData?[0] else { return }
         let n = Int(buffer.frameLength)
         guard n > 0 else { return }
         var sum: Float = 0
         for i in stride(from: 0, to: n, by: 4) { sum += ch[i] * ch[i] }
         let rms = sqrt(sum / Float((n + 3) / 4))
-        // Map -65 dB...-15 dB to 0...1 so normal speaking 1–1.5m from a tripod registers cleanly.
         let db = 20 * log10(max(rms, 1e-6))
         let level = min(1, max(0, (db + 65) / 50))
         DispatchQueue.main.async { [weak self] in self?.onLevel?(level) }
@@ -490,7 +463,7 @@ final class SpeechFollower {
         }
         if isFinal || error != nil {
             stopTask()
-            DispatchQueue.main.asyncAfter(deadline: .now() + (error != nil && text == nil ? 0.4 : 0.05)) { [weak self] in
+            DispatchQueue.main.asyncAfter(deadline: .now() + (error != nil && text == nil ? 0.45 : 0.08)) { [weak self] in
                 guard let self, self.running, self.recognizing, self.task == nil && self.live == nil else { return }
                 self.startTask()
             }
@@ -499,17 +472,20 @@ final class SpeechFollower {
 
     private func tickHousekeeping() {
         guard running else { return }
-        startKeepAlive()
-        if !engine.isRunning {
-            if now() - lastMicRetry > 1 {
-                lastMicRetry = now()
-                recover()
+        audioQueue.async { [weak self] in
+            guard let self else { return }
+            self.startKeepAlive()
+            if !self.engine.isRunning {
+                let now = Date().timeIntervalSinceReferenceDate
+                if now - self.lastMicRetry > 1.5 {
+                    self.lastMicRetry = now
+                    self.recoverOnAudioQueue()
+                }
             }
-            return
         }
         guard recognizing else { return }
         if live != nil { return }
-        if task == nil { startTask(); return }
+        if task == nil && engine.isRunning { startTask(); return }
         let age = Date().timeIntervalSince(taskStarted)
         let quiet = Date().timeIntervalSince(lastResultAt)
         let tokenCap = language == .chinese ? 240 : 160
@@ -531,46 +507,62 @@ final class SpeechFollower {
             if type == .began {
                 self.status = .interrupted
             } else {
-                self.startKeepAlive()
-                self.recover()
+                self.scheduleRecover()
             }
         })
         observers.append(nc.addObserver(forName: AVAudioSession.mediaServicesWereResetNotification, object: session, queue: .main) { [weak self] _ in
-            self?.recover()
+            self?.scheduleRecover()
         })
         observers.append(nc.addObserver(forName: AVAudioSession.routeChangeNotification, object: session, queue: .main) { [weak self] note in
             guard let self else { return }
             let reason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt).map(String.init) ?? "-"
             CueLog.write("route change reason \(reason) engine \(self.engine.isRunning)")
             guard self.running, !self.engine.isRunning else { return }
-            self.recover()
+            self.scheduleRecover()
         })
         #endif
         observers.append(NotificationCenter.default.addObserver(forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main) { [weak self] _ in
             CueLog.write("engine configuration change, running \(self?.engine.isRunning ?? false)")
-            self?.recover()
+            self?.scheduleRecover()
         })
     }
 
     private var lastMicRetry: Double = 0
-    private func now() -> Double { Date().timeIntervalSinceReferenceDate }
 
-    private func recover() {
+    private func scheduleRecover() {
         guard running else { return }
+        audioQueue.async { [weak self] in
+            self?.recoverOnAudioQueue()
+        }
+    }
+
+    private func recoverOnAudioQueue() {
+        guard !recovering else { return }
+        recovering = true
+        defer { recovering = false }
         startKeepAlive()
         if engine.isRunning {
-            if status != .listening { status = .listening }
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.running else { return }
+                if self.status != .listening { self.status = .listening }
+            }
             return
         }
         do {
             try configureSession()
             try startEngine()
-            if recognizing { stopTask(); startTask() }
-            status = .listening
             CueLog.write("mic back")
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.running else { return }
+                if self.recognizing { self.stopTask(); self.startTask() }
+                self.status = .listening
+            }
         } catch {
-            if status != .interrupted { CueLog.write("mic still busy: \(error)") }
-            status = .interrupted
+            DispatchQueue.main.async { [weak self] in
+                guard let self, self.running else { return }
+                if self.status != .interrupted { CueLog.write("mic still busy: \(error)") }
+                self.status = .interrupted
+            }
         }
     }
 }

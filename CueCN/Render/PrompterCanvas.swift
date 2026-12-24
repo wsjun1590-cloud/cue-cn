@@ -1,7 +1,8 @@
 import SwiftUI
 import UIKit
 
-/// Draws the engine's current frame. Drag to scroll, tap to pause.
+/// Draws the engine's current frame synchronously on the main thread (fast <0.5ms run-length
+/// batched CoreText draw — avoids background CA thread data races with mutable engine state).
 final class PrompterCanvasView: UIView {
     weak var engine: PrompterEngine?
 
@@ -9,7 +10,6 @@ final class PrompterCanvasView: UIView {
         super.init(frame: frame)
         backgroundColor = .black
         isOpaque = true
-        layer.drawsAsynchronously = true
         contentMode = .redraw
         addGestureRecognizer(UIPanGestureRecognizer(target: self, action: #selector(pan(_:))))
         addGestureRecognizer(UITapGestureRecognizer(target: self, action: #selector(tap)))
@@ -19,6 +19,7 @@ final class PrompterCanvasView: UIView {
 
     override func draw(_ rect: CGRect) {
         guard let ctx = UIGraphicsGetCurrentContext(), let frame = engine?.currentFrame else { return }
+        guard bounds.width > 0, bounds.height > 0, frame.size.width > 0, frame.size.height > 0 else { return }
         ctx.scaleBy(x: bounds.width / frame.size.width, y: bounds.height / frame.size.height)
         PrompterRenderer.draw(frame, in: ctx)
     }

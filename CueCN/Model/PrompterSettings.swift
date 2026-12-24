@@ -171,6 +171,8 @@ final class PrompterSettings {
     var margin: Double { didSet { save("margin", margin) } }
     var lineSpacing: Double { didSet { save("lineSpacing", lineSpacing) } }
     var serverURL: String { didSet { save("serverURL", serverURL) } }
+    var autoOpenCameraOnFloat: Bool { didSet { save("autoOpenCameraOnFloat", autoOpenCameraOnFloat) } }
+    var cameraShortcutName: String { didSet { save("cameraShortcutName", cameraShortcutName) } }
 
     var fontSizePreset: FontSizePreset {
         get { FontSizePreset.nearest(to: fontSize) }
@@ -201,6 +203,8 @@ final class PrompterSettings {
         margin = d.object(forKey: "margin") as? Double ?? 18
         lineSpacing = d.object(forKey: "lineSpacing") as? Double ?? 1.28
         serverURL = d.string(forKey: "serverURL") ?? ""
+        autoOpenCameraOnFloat = d.object(forKey: "autoOpenCameraOnFloat") as? Bool ?? true
+        cameraShortcutName = d.string(forKey: "cameraShortcutName") ?? "打开相机"
     }
 
     private func save(_ key: String, _ value: Any) {

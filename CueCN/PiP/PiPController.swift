@@ -80,10 +80,23 @@ final class PiPController: NSObject {
     }
 
     func tearDown() {
+        pendingPause?.cancel()
+        pendingPause = nil
+        if let obs = backgroundObserver {
+            NotificationCenter.default.removeObserver(obs)
+            backgroundObserver = nil
+        }
         controller?.stopPictureInPicture()
         possibleObservation = nil
         controller = nil
+        isActive = false
         sourceView.displayLayer.sampleBufferRenderer.flush()
+    }
+
+    deinit {
+        if let obs = backgroundObserver {
+            NotificationCenter.default.removeObserver(obs)
+        }
     }
 
     private var lastDimensions: CMVideoDimensions?
