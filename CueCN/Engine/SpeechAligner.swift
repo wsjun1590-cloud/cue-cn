@@ -380,11 +380,17 @@ final class SpeechAligner {
                     recentNeeded = delta > 20 || delta < -2 ? 1.65 : 1.35
                 } else if adLib {
                     recentNeeded = 1.15
+                } else if doc.isChinese {
+                    // Single Chinese stopword ("啊/的/了") weighs 0.40, while a real content char weighs >=0.65.
+                    // Requiring >=0.62 prevents a stray filler/particle at the start of an ad-lib from pulling ahead.
+                    recentNeeded = delta > 14 || delta < -2 ? 1.15 : (delta <= 3 ? 0.62 : 0.9)
                 } else {
                     recentNeeded = delta > 14 || delta < -2 ? 1.0 : (delta <= 3 ? 0.4 : 0.75)
                 }
 
-                let normal = (delta == 0 || recent >= recentNeeded)
+                // Never let a Chinese jump over skipped script characters land solely on stopwords.
+                let stopwordOnlySkip = doc.isChinese && delta >= 2 && K[idx] >= 1 && P[idx] == 0
+                let normal = !stopwordOnlySkip && (delta == 0 || recent >= recentNeeded)
                     && passes(score: score, matches: matches, contentMatches: contentMatches,
                               delta: delta, strict: strict, adLib: adLib, sentenceStart: atSentenceStart, rowBack: rowBack)
                 let singleWordJump = !strict && !adLib && matches >= 1 && delta >= 2 && delta <= 12 && recent >= 0.8
