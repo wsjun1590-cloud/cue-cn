@@ -46,6 +46,7 @@ check(TextNormalizer.chinesePhoneticSimilarity("重", TextNormalizer.phonetic("�
 check(TextNormalizer.chinesePhoneticSimilarity("蓝", TextNormalizer.phonetic("蓝"), "南", TextNormalizer.phonetic("南")) >= 0.7, "l/n tolerance 蓝/南")
 check(TextNormalizer.chinesePhoneticSimilarity("便", TextNormalizer.phonetic("便"), "想", TextNormalizer.phonetic("想")) == 0, "Unrelated initials 便/想 must not match")
 check(TextNormalizer.chinesePhoneticSimilarity("天", TextNormalizer.phonetic("天"), "前", TextNormalizer.phonetic("前")) == 0, "Unrelated initials 天/前 must not match")
+check(TextNormalizer.chinesePhoneticSimilarity("先", TextNormalizer.phonetic("先"), "信", TextNormalizer.phonetic("信")) == 0, "Distinct vowels 先/信 must not match")
 
 // MARK: - 2. Chinese Punctuation Gluing & Space Preservation
 
@@ -370,6 +371,22 @@ do {
     print("  Case D (ad-lib starting with literal char '想' from next line): locked=\(lockedPos4) after=\(a4.position) adLib=\(a4.isAdLibbing)")
     check(a4.position == lockedPos4, "Case D: Must not drift on single literal char at ad-lib start (\(lockedPos4) -> \(a4.position))")
     check(a4.isAdLibbing, "Case D: Should enter ad-lib hold state")
+
+    var resumedD = -1
+    var cntD = 0
+    for w in s2Start..<min(s3Start, s2Start + 10) {
+        let toks = doc.tokens[doc.words[w].tokenRange]
+        guard !toks.isEmpty else { continue }
+        hyp4.append(contentsOf: toks)
+        cntD += toks.count
+        a4.update(hypothesis: hyp4)
+        if !a4.isAdLibbing && abs(a4.wordPosition - (w + 1)) <= 1 {
+            resumedD = cntD
+            break
+        }
+    }
+    print("  Case D resume on next sentence: unlocked after \(resumedD) chars")
+    check(resumedD > 0 && resumedD <= 6, "Case D: Failed to resume next sentence (\(resumedD))")
 }
 
 // MARK: - 4. Chinese Voice Commands & In-Script Guard

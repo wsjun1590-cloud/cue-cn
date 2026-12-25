@@ -336,9 +336,6 @@ enum TextNormalizer {
                 return 0.72
             }
         }
-        if ap.count >= 3 && bp.count >= 3 && ap.first == bp.first && editSimilarity(ap, bp) >= 0.75 {
-            return 0.55
-        }
         return 0
     }
 

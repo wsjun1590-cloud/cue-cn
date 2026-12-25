@@ -252,6 +252,12 @@ final class SpeechAligner {
         var AP = [Int16](repeating: 0, count: (m + 1) * w)
         var AC = [Int16](repeating: 0, count: (m + 1) * w)
         var AE = [Int16](repeating: 0, count: (m + 1) * w)
+        // Consecutive inline skip / extra-spoken runs: capped so a high-scoring previous sentence
+        // cannot tunnel across 10–30 skipped/off-script tokens and masquerade as a match later on.
+        var KS = [Int16](repeating: 0, count: (m + 1) * w)
+        var ES = [Int16](repeating: 0, count: (m + 1) * w)
+        let maxInlineSkip: Int16 = doc.isChinese ? 5 : 4
+        let maxInlineExtra: Int16 = doc.isChinese ? 5 : 4
         let recentFrom = m - (doc.isChinese ? 4 : 3)
         let tn = tuning
 
@@ -269,9 +275,15 @@ final class SpeechAligner {
                 let ti = lo + j - 1
                 let sim = similarity(s, ti, isLast: isLast)
                 let diagScore = sim > 0 ? sim * doc.weights[ti] : tn.mismatch
-                let diag = H[prev + j - 1] + diagScore
-                let up = H[prev + j] - tn.gapSpoken
-                let left = H[row + j - 1] - (doc.isStopword[ti] ? tn.gapScriptStopword : tn.gapScript)
+                let diag: Float = (sim > 0 || ES[prev + j - 1] < maxInlineExtra)
+                    ? (H[prev + j - 1] + diagScore)
+                    : -1
+                let up: Float = ES[prev + j] < maxInlineExtra
+                    ? (H[prev + j] - tn.gapSpoken)
+                    : -1
+                let left: Float = KS[row + j - 1] < maxInlineSkip
+                    ? (H[row + j - 1] - (doc.isStopword[ti] ? tn.gapScriptStopword : tn.gapScript))
+                    : -1
                 var best: Float = 0
                 var matches: Int16 = 0
                 var content: Int16 = 0
@@ -333,15 +345,18 @@ final class SpeechAligner {
                     AP[row + j] = AP[from] + (isAhead ? 1 : 0)
                     AC[row + j] = AC[from] + (isAhead && isContent ? 1 : 0)
                     AE[row + j] = isAhead ? AE[from] : 0
+                    KS[row + j] = 0; ES[row + j] = 0
                 case .mergedScript:
                     let isAhead = ti >= position
                     P[row + j] = P[from] + 1; K[row + j] = K[from]
                     AP[row + j] = AP[from] + (isAhead ? 1 : 0)
                     AC[row + j] = AC[from] + (isAhead ? 1 : 0)
                     AE[row + j] = isAhead ? AE[from] : 0
+                    KS[row + j] = 0; ES[row + j] = 0
                 case .start:
                     P[row + j] = 0; K[row + j] = 0
                     AP[row + j] = 0; AC[row + j] = 0; AE[row + j] = 0
+                    KS[row + j] = 0; ES[row + j] = 0
                 case .match:
                     let isAhead = ti >= position
                     let isContent = !doc.isStopword[ti]
@@ -349,19 +364,23 @@ final class SpeechAligner {
                     AP[row + j] = AP[prev + j - 1] + (isAhead ? 1 : 0)
                     AC[row + j] = AC[prev + j - 1] + (isAhead && isContent ? 1 : 0)
                     AE[row + j] = isAhead ? AE[prev + j - 1] : 0
+                    KS[row + j] = 0; ES[row + j] = 0
                 case .mismatch:
                     P[row + j] = P[prev + j - 1]; K[row + j] = K[prev + j - 1]
                     AP[row + j] = AP[prev + j - 1]; AC[row + j] = AC[prev + j - 1]
                     AE[row + j] = (lo + j >= position) ? (AE[prev + j - 1] + 1) : AE[prev + j - 1]
+                    KS[row + j] = KS[prev + j - 1]; ES[row + j] = ES[prev + j - 1] + 1
                 case .extraSpoken:
                     P[row + j] = P[prev + j]; K[row + j] = K[prev + j]
                     AP[row + j] = AP[prev + j]; AC[row + j] = AC[prev + j]
                     AE[row + j] = (lo + j >= position) ? (AE[prev + j] + 1) : AE[prev + j]
+                    KS[row + j] = KS[prev + j]; ES[row + j] = ES[prev + j] + 1
                 case .skippedScript:
                     P[row + j] = 0
                     K[row + j] = O[row + j - 1] == .skippedScript ? K[row + j - 1] + 1 : 1
                     AP[row + j] = AP[row + j - 1]; AC[row + j] = AC[row + j - 1]
                     AE[row + j] = AE[row + j - 1]
+                    KS[row + j] = KS[row + j - 1] + 1; ES[row + j] = ES[row + j - 1]
                 }
                 H[row + j] = best
                 M[row + j] = matches
@@ -425,7 +444,10 @@ final class SpeechAligner {
                     (AE[idx] >= 1 && (AP[idx] < 2 || AC[idx] < 1))
                     || (delta >= 2 && doc.sentenceStartTokens.contains(position) && (AP[idx] < 2 || AC[idx] < 1))
                 )
-                let normal = !stopwordOnlySkip && !weakPostPosAdvance && (delta == 0 || recent >= recentNeeded)
+                // In ad-lib hold mode, forward re-anchor must earn real matches past `position`
+                // rather than borrowing leftover score from before the ad-lib started.
+                let weakAdLibForward = adLib && doc.isChinese && delta > 0 && remaining >= 3 && (AP[idx] < 3 || AC[idx] < 2)
+                let normal = !stopwordOnlySkip && !weakPostPosAdvance && !weakAdLibForward && (delta == 0 || recent >= recentNeeded)
                     && passes(score: score, matches: matches, contentMatches: contentMatches,
                               delta: delta, strict: strict, adLib: adLib, sentenceStart: atSentenceStart, rowBack: rowBack)
                 let singleWordJump = !strict && !adLib && matches >= 1 && delta >= 2 && delta <= 12 && recent >= 0.8
