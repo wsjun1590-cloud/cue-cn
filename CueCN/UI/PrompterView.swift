@@ -45,7 +45,9 @@ struct PrompterView: View {
         .statusBarHidden()
         .onAppear { session.engine.start() }
         .onDisappear { session.engine.stop() }
-        .sheet(isPresented: $session.showSettings) {
+        .sheet(isPresented: $session.showSettings, onDismiss: {
+            session.engine.refreshNow()
+        }) {
             SettingsView()
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)

@@ -1,4 +1,4 @@
-# 灵动提词（CueCN v1.1.0）— 免费开源 iPhone 双模悬浮语音提词器
+# 灵动提词（CueCN v1.2.0）— 免费开源 iPhone 双模悬浮语音提词器
 
 基于 MIT 开源项目 [Rickboers/cue](https://github.com/Rickboers/cue) 深度改造的 **中文 + 中英混排 iPhone 语音跟读提词器**，**完全免费、无限文稿、零广告、纯本机离线语音识别**。
 

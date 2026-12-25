@@ -514,7 +514,7 @@ final class PrompterEngine {
 
     private func ensureLayout(_ g: Geometry) {
         let width = g.scriptSize.width - g.padX * 2
-        let key = "\(settings.fontSize)|\(width)|\(settings.lineSpacing)|\(pointsLayout.rawValue)|\(settings.shape.rawValue)"
+        let key = "\(settings.fontSize)|\(width)|\(settings.margin)|\(settings.lineSpacing)|\(settings.readingLine)|\(settings.dimSpoken)|\(pointsLayout.rawValue)|\(settings.shape.rawValue)"
         guard key != geometryKey else { return }
         geometryKey = key
         layout = PrompterLayout(doc: doc, fontSize: CGFloat(settings.fontSize), width: width,

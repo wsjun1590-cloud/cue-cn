@@ -55,17 +55,18 @@ enum CameraCodec: String, CaseIterable, Identifiable, Codable {
 
 /// Native hardware 4K 60fps Rec.709 SDR camera engine with unified single-microphone audio output.
 ///
-/// Crash-proof recording design:
-/// - Always checks `availableVideoCodecTypesForAssetWriter(writingTo:)` before querying
-///   `recommendedVideoSettings(forVideoCodecType:...)` (passing an unsupported codec like H.264
-///   at 4K 60fps throws an uncatchable ObjC `NSInvalidArgumentException`).
-/// - Always validates both video and audio output settings with `AVAssetWriter.canApply(outputSettings:forMediaType:)`
-///   and falls back cleanly to explicit hardware-safe settings derived from the live pixel/audio buffers.
+/// Production-hardened guarantees:
+/// - Explicitly locks constant FPS and disables iOS 18+ auto low-light FPS drop + HDR.
+/// - Guards all codec/format queries via `availableVideoCodecTypesForAssetWriter` + `canApply(outputSettings:forMediaType:)`.
+/// - Auto-saves active recordings safely on phone calls / app backgrounding / session interruptions,
+///   and recovers camera preview + audio session cleanly on resume.
+/// - Uses a static Photos saver so videos still finish saving to Photos even if the screen closes immediately.
 @Observable
 final class CameraRecorder: NSObject {
 
     private(set) var isRunning = false
     private(set) var isRecording = false
+    private(set) var isSaving = false
     private(set) var isFrontCamera = true
     private(set) var recordingSeconds: TimeInterval = 0
     private(set) var activeFormatLabel = "4K 60 · SDR"
@@ -87,6 +88,8 @@ final class CameraRecorder: NSObject {
     @ObservationIgnored private var videoInput: AVCaptureDeviceInput?
     @ObservationIgnored private var audioInput: AVCaptureDeviceInput?
     @ObservationIgnored private var configured = false
+    @ObservationIgnored private var shouldBeRunning = false
+    @ObservationIgnored private var lifecycleObservers: [NSObjectProtocol] = []
 
     // AssetWriter & live format state (accessed strictly on sampleQueue)
     @ObservationIgnored private var writer: AVAssetWriter?
@@ -107,6 +110,10 @@ final class CameraRecorder: NSObject {
     @ObservationIgnored private var currentCodec: CameraCodec = PrompterSettings.shared.cameraCodec
     @ObservationIgnored private var mirrorFront: Bool = PrompterSettings.shared.mirrorFrontCamera
 
+    deinit {
+        lifecycleObservers.forEach(NotificationCenter.default.removeObserver)
+    }
+
     // MARK: - Permissions & Lifecycle
 
     static func requestPermissions() async -> (camera: Bool, mic: Bool) {
@@ -126,12 +133,14 @@ final class CameraRecorder: NSObject {
         self.currentCodec = codec
         self.mirrorFront = mirrorFront
         self.errorMessage = nil
+        self.shouldBeRunning = true
+        installLifecycleObservers()
 
         sessionQueue.async { [weak self] in
             guard let self else { return }
             self.configureAudioSession()
             self.configureCaptureSession(front: front, quality: quality)
-            if !self.session.isRunning {
+            if self.shouldBeRunning, !self.session.isRunning {
                 self.session.startRunning()
             }
             DispatchQueue.main.async {
@@ -141,10 +150,13 @@ final class CameraRecorder: NSObject {
     }
 
     func stop() {
+        shouldBeRunning = false
+        removeLifecycleObservers()
         durationTimer?.invalidate()
         durationTimer = nil
         if isRecording {
-            stopRecording(saveToPhotos: false)
+            // Always save any active recording before tearing down so user never loses footage.
+            stopRecording(saveToPhotos: true)
         }
         sessionQueue.async { [weak self] in
             guard let self else { return }
@@ -157,8 +169,63 @@ final class CameraRecorder: NSObject {
         }
     }
 
+    private func installLifecycleObservers() {
+        guard lifecycleObservers.isEmpty else { return }
+        let nc = NotificationCenter.default
+        lifecycleObservers = [
+            nc.addObserver(forName: UIApplication.willResignActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                guard let self else { return }
+                if self.isRecording {
+                    CueLog.write("camera auto-saving on willResignActive")
+                    self.stopRecording(saveToPhotos: true)
+                }
+            },
+            nc.addObserver(forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+                guard let self, self.shouldBeRunning else { return }
+                self.resumeSessionAfterInterruption()
+            },
+            nc.addObserver(forName: AVCaptureSession.wasInterruptedNotification, object: session, queue: .main) { [weak self] _ in
+                guard let self else { return }
+                if self.isRecording {
+                    CueLog.write("camera auto-saving on session interruption")
+                    self.stopRecording(saveToPhotos: true)
+                }
+            },
+            nc.addObserver(forName: AVCaptureSession.interruptionEndedNotification, object: session, queue: .main) { [weak self] _ in
+                guard let self, self.shouldBeRunning else { return }
+                self.resumeSessionAfterInterruption()
+            },
+            nc.addObserver(forName: AVAudioSession.interruptionNotification, object: AVAudioSession.sharedInstance(), queue: .main) { [weak self] note in
+                guard let self, self.shouldBeRunning,
+                      let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt,
+                      let type = AVAudioSession.InterruptionType(rawValue: raw) else { return }
+                if type == .ended {
+                    self.resumeSessionAfterInterruption()
+                }
+            },
+        ]
+    }
+
+    private func removeLifecycleObservers() {
+        lifecycleObservers.forEach(NotificationCenter.default.removeObserver)
+        lifecycleObservers = []
+    }
+
+    private func resumeSessionAfterInterruption() {
+        sessionQueue.async { [weak self] in
+            guard let self, self.shouldBeRunning else { return }
+            self.configureAudioSession()
+            if !self.session.isRunning {
+                self.session.startRunning()
+            }
+            DispatchQueue.main.async {
+                self.isRunning = self.session.isRunning
+            }
+        }
+    }
+
     func flipCamera() {
-        guard !isRecording else { return }
+        guard !isRecording, !startingRecording else { return }
         let nextFront = !isFrontCamera
         isFrontCamera = nextFront
         sessionQueue.async { [weak self] in
@@ -168,7 +235,7 @@ final class CameraRecorder: NSObject {
     }
 
     func setQuality(_ quality: CameraQuality) {
-        guard !isRecording, quality != currentQuality else { return }
+        guard !isRecording, !startingRecording, quality != currentQuality else { return }
         currentQuality = quality
         sessionQueue.async { [weak self] in
             guard let self else { return }
@@ -177,7 +244,7 @@ final class CameraRecorder: NSObject {
     }
 
     func setCodec(_ codec: CameraCodec) {
-        guard !isRecording else { return }
+        guard !isRecording, !startingRecording else { return }
         currentCodec = codec
         sessionQueue.async { [weak self] in
             guard let self else { return }
@@ -244,7 +311,7 @@ final class CameraRecorder: NSObject {
         let quality = currentQuality
         let codec = currentCodec
         let url = FileManager.default.temporaryDirectory
-            .appendingPathComponent("CueCN_\(Int(Date().timeIntervalSince1970)).mov")
+            .appendingPathComponent("CueCN_\(Int(Date().timeIntervalSince1970))_\(UUID().uuidString.prefix(6)).mov")
         try? FileManager.default.removeItem(at: url)
 
         sampleQueue.async { [weak self] in
@@ -312,29 +379,21 @@ final class CameraRecorder: NSObject {
         }
     }
 
-    /// Builds verified video settings guaranteed not to throw NSInvalidArgumentException.
-    /// Priority:
-    /// 1. Apple's recommended settings for the user's preferred codec (ONLY if listed in `availableVideoCodecTypesForAssetWriter`).
-    /// 2. Apple's default `recommendedVideoSettingsForAssetWriter(writingTo: .mov)` (e.g. native HEVC for 4K 60fps).
-    /// 3. Explicit clean manual settings matching the live `CVPixelBuffer` dimensions.
     private func safeVideoSettings(for writer: AVAssetWriter, preferredCodec: CameraCodec, quality: CameraQuality) -> [String: Any]? {
         let supported = videoOutput.availableVideoCodecTypesForAssetWriter(writingTo: .mov)
 
-        // Candidate 1: User-selected codec (guarded by `supported.contains` so AVFoundation never throws)
         if supported.contains(preferredCodec.avCodec),
            let rec = videoOutput.recommendedVideoSettings(forVideoCodecType: preferredCodec.avCodec, assetWriterOutputFileType: .mov),
            let fitted = alignDimensionsIfNeeded(rec, writer: writer) {
             return fitted
         }
 
-        // Candidate 2: Apple's native default recommended settings for current capture format
         if let recDefault = videoOutput.recommendedVideoSettingsForAssetWriter(writingTo: .mov),
            let fitted = alignDimensionsIfNeeded(recDefault, writer: writer) {
             return fitted
         }
 
-        // Candidate 3: Explicit manual fallback using live pixel buffer dimensions
-        let w = latestVideoSize?.width ?? Int(quality.height) // portrait rotated: 2160 x 3840
+        let w = latestVideoSize?.width ?? Int(quality.height)
         let h = latestVideoSize?.height ?? Int(quality.width)
         let chosenCodec: AVVideoCodecType = supported.contains(preferredCodec.avCodec)
             ? preferredCodec.avCodec
@@ -367,8 +426,6 @@ final class CameraRecorder: NSObject {
         dict[AVVideoCodecKey] != nil && dict[AVVideoWidthKey] != nil && dict[AVVideoHeightKey] != nil
     }
 
-    /// Ensures recommended dimensions match the actual delivered pixel buffer (avoiding stretched frames
-    /// if an iOS version reports unrotated sensor dimensions while the connection rotates 90°).
     private func alignDimensionsIfNeeded(_ dict: [String: Any], writer: AVAssetWriter) -> [String: Any]? {
         guard isCompleteVideoSettings(dict) else { return nil }
         if let live = latestVideoSize,
@@ -385,7 +442,6 @@ final class CameraRecorder: NSObject {
         return writer.canApply(outputSettings: dict, forMediaType: .video) ? dict : nil
     }
 
-    /// Builds verified AAC audio settings guaranteed not to throw NSInvalidArgumentException.
     private func safeAudioSettings(for writer: AVAssetWriter) -> [String: Any]? {
         if let rec = audioOutput.recommendedAudioSettingsForAssetWriter(writingTo: .mov),
            !rec.isEmpty,
@@ -417,6 +473,7 @@ final class CameraRecorder: NSObject {
         durationTimer?.invalidate()
         durationTimer = nil
         isRecording = false
+        if saveToPhotos { isSaving = true }
         let label = activeFormatLabel
 
         sampleQueue.async { [weak self] in
@@ -434,17 +491,32 @@ final class CameraRecorder: NSObject {
             self.activeOutputURL = nil
             self.writerSessionStarted = false
 
-            guard let w, let url else { return }
+            guard let w, let url else {
+                DispatchQueue.main.async { self.isSaving = false }
+                return
+            }
             if started && w.status == .writing {
                 vIn?.markAsFinished()
                 aIn?.markAsFinished()
                 w.finishWriting { [weak self] in
                     if saveToPhotos && w.status == .completed {
-                        self?.saveVideoToPhotos(url: url, formatLabel: label)
+                        Self.persistToPhotosLibrary(url: url, formatLabel: label) { result in
+                            DispatchQueue.main.async {
+                                self?.isSaving = false
+                                switch result {
+                                case .success(let msg):
+                                    UINotificationFeedbackGenerator().notificationOccurred(.success)
+                                    self?.showSaveToast(msg)
+                                case .failure(let err):
+                                    self?.errorMessage = err.localizedDescription
+                                }
+                            }
+                        }
                     } else {
                         try? FileManager.default.removeItem(at: url)
-                        if let err = w.error {
-                            DispatchQueue.main.async {
+                        DispatchQueue.main.async {
+                            self?.isSaving = false
+                            if let err = w.error {
                                 self?.errorMessage = "录像保存失败：\(err.localizedDescription)"
                             }
                         }
@@ -453,18 +525,19 @@ final class CameraRecorder: NSObject {
             } else {
                 w.cancelWriting()
                 try? FileManager.default.removeItem(at: url)
+                DispatchQueue.main.async { self.isSaving = false }
             }
         }
     }
 
-    private func saveVideoToPhotos(url: URL, formatLabel: String) {
+    /// Static saver so finalizing footage still writes to Photos even if the view dismisses immediately.
+    private static func persistToPhotosLibrary(url: URL, formatLabel: String, completion: @escaping (Result<String, Error>) -> Void) {
         Task {
             let status = await PHPhotoLibrary.requestAuthorization(for: .addOnly)
             guard status == .authorized || status == .limited else {
                 try? FileManager.default.removeItem(at: url)
-                await MainActor.run {
-                    self.errorMessage = "请在「设置→灵动提词→照片」允许添加到相册"
-                }
+                completion(.failure(NSError(domain: "CueCN.Photos", code: 1,
+                                            userInfo: [NSLocalizedDescriptionKey: "请在「设置→灵动提词→照片」允许添加到相册"])))
                 return
             }
             do {
@@ -472,14 +545,11 @@ final class CameraRecorder: NSObject {
                     PHAssetChangeRequest.creationRequestForAssetFromVideo(atFileURL: url)
                 }
                 try? FileManager.default.removeItem(at: url)
-                await MainActor.run {
-                    self.showSaveToast("已保存 \(formatLabel) 到系统相册")
-                }
+                completion(.success("已保存 \(formatLabel) 到系统相册"))
             } catch {
                 try? FileManager.default.removeItem(at: url)
-                await MainActor.run {
-                    self.errorMessage = "写入相册失败：\(error.localizedDescription)"
-                }
+                completion(.failure(NSError(domain: "CueCN.Photos", code: 2,
+                                            userInfo: [NSLocalizedDescriptionKey: "写入相册失败：\(error.localizedDescription)"])))
             }
         }
     }
@@ -510,6 +580,11 @@ final class CameraRecorder: NSObject {
     }
 
     private func configureCaptureSession(front: Bool, quality: CameraQuality) {
+        // Clear stale dimensions from previous camera/resolution before reconfiguring.
+        sampleQueue.sync {
+            latestVideoSize = nil
+        }
+
         session.beginConfiguration()
         defer { session.commitConfiguration() }
 
@@ -647,6 +722,10 @@ final class CameraRecorder: NSObject {
                     if chosen.supportedColorSpaces.contains(.sRGB) {
                         device.activeColorSpace = .sRGB
                     }
+                    // Explicitly disable iOS 18+ auto low-light FPS drop before locking constant FPS.
+                    if #available(iOS 18.0, *), chosen.isAutoVideoFrameRateSupported {
+                        device.isAutoVideoFrameRateEnabled = false
+                    }
                     let frameDur = CMTime(value: 1, timescale: CMTimeScale(tfps))
                     device.activeVideoMinFrameDuration = frameDur
                     device.activeVideoMaxFrameDuration = frameDur
@@ -685,7 +764,6 @@ extension CameraRecorder: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptur
             return
         }
 
-        // Video sample buffer: track real delivered dimensions for fallback writer safety.
         if let pb = CMSampleBufferGetImageBuffer(sampleBuffer) {
             latestVideoSize = (CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb))
         }
@@ -703,6 +781,7 @@ extension CameraRecorder: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptur
                 self.durationTimer?.invalidate()
                 self.durationTimer = nil
                 self.isRecording = false
+                self.isSaving = false
                 self.errorMessage = "录像中断：\(errMsg)"
             }
             return

@@ -45,13 +45,21 @@ jobs:
 
       - name: Generate Xcode project via XcodeGen
         run: |
-          if ! command -v xcodegen >/dev/null 2>&1; then
-            brew install xcodegen
+          XCODEGEN_BIN="$(command -v xcodegen || true)"
+          if [ -z "$XCODEGEN_BIN" ]; then
+            if curl -fsSL "https://github.com/yonaskolb/XcodeGen/releases/latest/download/xcodegen.zip" -o "$RUNNER_TEMP/xcodegen.zip"; then
+              unzip -q "$RUNNER_TEMP/xcodegen.zip" -d "$RUNNER_TEMP/xg"
+              XCODEGEN_BIN="$RUNNER_TEMP/xg/xcodegen/bin/xcodegen"
+              chmod +x "$XCODEGEN_BIN"
+            else
+              HOMEBREW_NO_AUTO_UPDATE=1 HOMEBREW_NO_INSTALL_CLEANUP=1 brew install xcodegen
+              XCODEGEN_BIN="$(command -v xcodegen)"
+            fi
           fi
           if [ -n "${{ github.event.inputs.bundle_id }}" ]; then
             sed -i '' "s/PRODUCT_BUNDLE_IDENTIFIER: .*/PRODUCT_BUNDLE_IDENTIFIER: ${{ github.event.inputs.bundle_id }}/" project.yml
           fi
-          xcodegen generate
+          "$XCODEGEN_BIN" generate
 
       - name: Build unsigned iOS device app (.app)
         run: |

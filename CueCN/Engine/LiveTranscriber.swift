@@ -97,20 +97,20 @@ final class LiveTranscriber {
         guard let conv else { return }
 
         let ratio = format.sampleRate / buffer.format.sampleRate
-        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 64)
+        let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio + 128)
         guard let out = AVAudioPCMBuffer(pcmFormat: format, frameCapacity: capacity) else { return }
         var supplied = false
         var error: NSError?
-        conv.convert(to: out, error: &error) { _, status in
+        let status = conv.convert(to: out, error: &error) { _, outStatus in
             if supplied {
-                status.pointee = .noDataNow
+                outStatus.pointee = .noDataNow
                 return nil
             }
             supplied = true
-            status.pointee = .haveData
+            outStatus.pointee = .haveData
             return buffer
         }
-        if error == nil, out.frameLength > 0 {
+        if error == nil, status != .error, out.frameLength > 0 {
             cont.yield(AnalyzerInput(buffer: out))
         }
     }

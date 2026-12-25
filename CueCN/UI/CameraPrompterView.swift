@@ -29,6 +29,7 @@ struct CameraPrompterView: View {
     @State private var countdownRemaining: Int = 0
     @State private var countdownTask: Task<Void, Never>?
     @State private var permissionDenied = false
+    @State private var micWarning: String?
     @State private var started = false
 
     init(script: Script, onSwitchToPiP: @escaping () -> Void, onCloseAll: @escaping () -> Void) {
@@ -75,7 +76,7 @@ struct CameraPrompterView: View {
                         .padding(.top, max(8, geo.safeAreaInsets.top + 2))
                         .padding(.horizontal, 12)
 
-                    if let err = session.recorder.errorMessage ?? (session.engine.mode == .voice ? session.engine.problem : nil) {
+                    if let err = session.recorder.errorMessage ?? micWarning ?? (session.engine.mode == .voice ? session.engine.problem : nil) {
                         Text(err)
                             .font(.caption.weight(.medium))
                             .foregroundStyle(.white)
@@ -85,7 +86,20 @@ struct CameraPrompterView: View {
                             .padding(.top, 8)
                     }
 
-                    if let toast = session.recorder.saveToast {
+                    if session.recorder.isSaving {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.small)
+                                .tint(.white)
+                            Text("正在保存到系统相册…")
+                                .font(.caption.weight(.semibold))
+                                .foregroundStyle(.white)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.vertical, 6)
+                        .background(.black.opacity(0.72), in: Capsule())
+                        .padding(.top, 8)
+                    } else if let toast = session.recorder.saveToast {
                         Label(toast, systemImage: "checkmark.circle.fill")
                             .font(.subheadline.weight(.semibold))
                             .foregroundStyle(.white)
@@ -167,7 +181,9 @@ struct CameraPrompterView: View {
             session.engine.backgroundAlpha = CGFloat(op)
             session.engine.refreshNow()
         }
-        .sheet(isPresented: $session.showSettings) {
+        .sheet(isPresented: $session.showSettings, onDismiss: {
+            session.engine.refreshNow()
+        }) {
             SettingsView()
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
@@ -246,6 +262,11 @@ struct CameraPrompterView: View {
             .frame(height: handleH)
             .background(Color.black.opacity(min(0.92, settings.overlayOpacity + 0.16)))
             .contentShape(Rectangle())
+            .onTapGesture(count: 2) {
+                let isNearCenter = abs(settings.overlayCenterY - 0.45) < 0.08 && abs(settings.overlayCenterX - 0.5) < 0.08
+                settings.overlayCenterX = 0.5
+                settings.overlayCenterY = isNearCenter ? 0.24 : 0.45
+            }
             .gesture(
                 DragGesture(minimumDistance: 2)
                     .onChanged { value in
@@ -295,7 +316,7 @@ struct CameraPrompterView: View {
         .clipShape(RoundedRectangle(cornerRadius: 16, style: .continuous))
         .overlay(
             RoundedRectangle(cornerRadius: 16, style: .continuous)
-                .strokeBorder(.white.opacity(0.24), lineWidth: 1)
+                .strokeBorder(.white.opacity(session.recorder.isRecording ? 0.12 : 0.24), lineWidth: 1)
         )
         .position(x: cx, y: cy)
         .onAppear { syncCanvasSize(targetSize) }
@@ -323,8 +344,8 @@ struct CameraPrompterView: View {
                     .frame(width: 34, height: 34)
                     .background(.black.opacity(0.5), in: Circle())
             }
-            .disabled(session.recorder.isRecording)
-            .opacity(session.recorder.isRecording ? 0.4 : 1)
+            .disabled(session.recorder.isRecording || session.recorder.isSaving)
+            .opacity((session.recorder.isRecording || session.recorder.isSaving) ? 0.4 : 1)
 
             // Resolution/FPS selector (locked during recording)
             Menu {
@@ -445,6 +466,9 @@ struct CameraPrompterView: View {
                         CameraPill(title: "语音", icon: "waveform", selected: session.engine.mode == .voice) {
                             settings.mode = .voice
                             session.engine.mode = .voice
+                            if session.engine.isPaused {
+                                session.engine.setPaused(false)
+                            }
                         }
                         CameraPill(title: "匀速", icon: "arrow.down.to.line", selected: session.engine.mode == .auto) {
                             settings.mode = .auto
@@ -566,6 +590,15 @@ struct CameraPrompterView: View {
                 permissionDenied = true
                 return
             }
+            if !perms.mic {
+                micWarning = "未开启麦克风权限，当前录像无声且暂用匀速滚屏"
+                if session.engine.mode == .voice {
+                    settings.mode = .auto
+                    session.engine.mode = .auto
+                }
+            } else {
+                micWarning = nil
+            }
             session.recorder.start(
                 front: true,
                 quality: settings.cameraQuality,
@@ -602,6 +635,7 @@ struct CameraPrompterView: View {
 
     private func toggleRecord() {
         if session.recorder.isRecording {
+            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             session.recorder.stopRecording(saveToPhotos: true)
             return
         }
@@ -612,11 +646,15 @@ struct CameraPrompterView: View {
         let secs = settings.cameraCountdown
         if secs > 0 {
             countdownRemaining = secs
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
             countdownTask = Task { @MainActor in
                 while countdownRemaining > 0 {
                     try? await Task.sleep(for: .seconds(1))
                     if Task.isCancelled { return }
                     countdownRemaining -= 1
+                    if countdownRemaining > 0 {
+                        UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                    }
                 }
                 beginRecordingNow()
             }
@@ -626,6 +664,7 @@ struct CameraPrompterView: View {
     }
 
     private func beginRecordingNow() {
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         if session.engine.isPaused {
             session.engine.setPaused(false)
         }

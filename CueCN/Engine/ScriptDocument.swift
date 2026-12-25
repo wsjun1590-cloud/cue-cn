@@ -95,6 +95,10 @@ final class ScriptDocument {
         }
 
         for ch in text {
+            // Strip invisible zero-width / BOM characters often copied from WeChat or Feishu.
+            if ch == "\u{200B}" || ch == "\u{200C}" || ch == "\u{200D}" || ch == "\u{FEFF}" {
+                continue
+            }
             if ch == "\n" || ch == "\r" || ch == "\u{2028}" || ch == "\u{2029}" {
                 flushASCII()
                 if !pendingPrefix.isEmpty { emitWord("") }

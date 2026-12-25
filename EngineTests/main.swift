@@ -61,6 +61,9 @@ check(mixDoc.words[1].spaceBefore == false, "No space between adjacent Chinese c
 if let openaiIdx = mixDoc.words.firstIndex(where: { $0.text.hasPrefix("OpenAI") }) {
     check(mixDoc.words[openaiIdx].spaceBefore == true, "Preserve explicit space before OpenAI")
 }
+// Zero-width / BOM sanitization (WeChat / Feishu paste artifacts)
+let zwDoc = ScriptDocument(text: "\u{FEFF}算\u{200B}力\u{200D}成\u{200C}本")
+check(zwDoc.words.map(\.text) == ["算", "力", "成", "本"], "Zero-width chars must be stripped cleanly")
 
 // MARK: - 3. Chinese Voice Following Simulation
 
