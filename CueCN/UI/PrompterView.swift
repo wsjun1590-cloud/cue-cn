@@ -144,9 +144,9 @@ private struct PrompterScreen: View {
 
                 Spacer(minLength: 4)
 
-                // 3-level Font Size preset: 小 / 中 / 大
+                // 4-level Font Size preset: 小 / 中 / 大 / 特
                 PresetStrip(
-                    label: "字号",
+                    label: "字",
                     options: FontSizePreset.allCases.map { ($0, $0.title) },
                     selection: Binding(
                         get: { settings.fontSizePreset },
@@ -413,13 +413,15 @@ private struct ModePillButton: View {
 
     var body: some View {
         Button(action: action) {
-            HStack(spacing: 4) {
+            HStack(spacing: 3) {
                 Image(systemName: systemName)
                     .font(.caption.weight(.bold))
                 Text(title)
                     .font(.caption.weight(.semibold))
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.85)
             }
-            .padding(.horizontal, 10)
+            .padding(.horizontal, 8)
             .padding(.vertical, 7)
             .foregroundStyle(selected ? .black : .white.opacity(0.85))
             .background(selected ? Color.cueAccent : Color.clear, in: Capsule())
@@ -434,13 +436,13 @@ private struct PresetStrip<T: Hashable>: View {
     @Binding var selection: T
 
     var body: some View {
-        HStack(spacing: 4) {
+        HStack(spacing: 2) {
             if let label {
                 Text(label)
                     .font(.caption2.weight(.semibold))
                     .foregroundStyle(.secondary)
-                    .padding(.leading, 6)
-                    .padding(.trailing, 2)
+                    .padding(.leading, 5)
+                    .padding(.trailing, 1)
             }
             ForEach(Array(options.enumerated()), id: \.offset) { _, opt in
                 let isSelected = selection == opt.0
@@ -449,8 +451,8 @@ private struct PresetStrip<T: Hashable>: View {
                 } label: {
                     Text(opt.1)
                         .font(.caption.weight(.bold))
-                        .frame(minWidth: 25, minHeight: 28)
-                        .padding(.horizontal, 3)
+                        .frame(minWidth: 24, minHeight: 28)
+                        .padding(.horizontal, 2)
                         .foregroundStyle(isSelected ? .black : .white)
                         .background(isSelected ? Color.white : Color.clear, in: Capsule())
                 }

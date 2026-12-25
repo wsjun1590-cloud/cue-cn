@@ -124,13 +124,13 @@ final class SpeechFollower {
         languageModel = nil
         if #available(iOS 17, macOS 14, *) {
             let langId = language.rawValue
-            Task.detached(priority: .utility) { [weak self] in
-                let config = await Self.buildLanguageModel(sentences: sentences, key: key, localeIdentifier: langId)
-                await MainActor.run {
-                    guard let self, self.modelKey == key, let config else { return }
-                    self.languageModel = config
-                    if self.recognizing { self.restartWhenQuiet = true }
-                }
+            Task { @MainActor [weak self] in
+                let config = await Task.detached(priority: .utility) {
+                    await SpeechFollower.buildLanguageModel(sentences: sentences, key: key, localeIdentifier: langId)
+                }.value
+                guard let self, self.modelKey == key, let config else { return }
+                self.languageModel = config
+                if self.recognizing { self.restartWhenQuiet = true }
             }
         }
     }
@@ -453,6 +453,13 @@ final class SpeechFollower {
     // MARK: - Recognition tasks
 
     private func startTask() {
+        let auth = SFSpeechRecognizer.authorizationStatus()
+        guard auth == .authorized else {
+            if auth == .denied || auth == .restricted {
+                status = .unavailable("请在「设置→灵动提词」开启语音识别权限")
+            }
+            return
+        }
         #if compiler(>=6.2)
         if #available(iOS 26, macOS 26, *), !liveFailed {
             startLive()
@@ -473,6 +480,22 @@ final class SpeechFollower {
             self.onHypothesis?(tokens)
         }
         l.onReset = { [weak self] in self?.onNewUtterance?() }
+        l.onEnded = { [weak self, weak l] in
+            guard let self, let l else { return }
+            var matched = false
+            self.lock.withLock {
+                if self.live === l {
+                    self.live = nil
+                    matched = true
+                }
+            }
+            guard matched, self.running, self.recognizing else { return }
+            CueLog.write("LiveTranscriber stream ended unexpectedly — restarting")
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { [weak self] in
+                guard let self, self.running, self.recognizing, self.live == nil, self.task == nil else { return }
+                self.startTask()
+            }
+        }
         lock.lock()
         live = l
         lock.unlock()

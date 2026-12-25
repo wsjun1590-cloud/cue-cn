@@ -135,7 +135,11 @@ struct LanSyncView: View {
         do {
             var req = URLRequest(url: url, timeoutInterval: 6)
             req.cachePolicy = .reloadIgnoringLocalCacheData
-            let (data, _) = try await URLSession.shared.data(for: req)
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            guard let http = resp as? HTTPURLResponse, http.statusCode == 200 else {
+                errorMessage = "导入失败：电脑端返回异常状态。"
+                return
+            }
             let decoded = try JSONDecoder().decode(ScriptDetailResponse.self, from: data)
             let spokenBody = decoded.spec.beats
                 .map { $0.spoken.trimmingCharacters(in: .whitespacesAndNewlines) }

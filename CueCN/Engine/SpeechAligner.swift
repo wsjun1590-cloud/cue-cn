@@ -139,6 +139,9 @@ final class SpeechAligner {
             if found.rowBack == 0 && found.matches >= 2 {
                 lastMatchCount = usable.count
                 consecutiveMisses = 0
+                if isAdLibbing && found.matches >= 4 && found.contentMatches >= 2 {
+                    isAdLibbing = false
+                }
             } else {
                 consecutiveMisses = prospectiveMisses
                 if consecutiveMisses >= adLibTrigger { isAdLibbing = true }

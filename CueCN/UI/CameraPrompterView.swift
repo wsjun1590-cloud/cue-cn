@@ -188,6 +188,9 @@ struct CameraPrompterView: View {
                 .presentationDetents([.large])
                 .presentationDragIndicator(.visible)
         }
+        .sensoryFeedback(.selection, trigger: settings.mode)
+        .sensoryFeedback(.selection, trigger: settings.fontSizePreset)
+        .sensoryFeedback(.selection, trigger: settings.scrollSpeedPreset)
     }
 
     // MARK: - Freely Draggable & Resizable Floating Teleprompter Overlay
@@ -196,18 +199,21 @@ struct CameraPrompterView: View {
     private func floatingTeleprompterBox(in geo: GeometryProxy) -> some View {
         let screenW = max(300, geo.size.width)
         let screenH = max(500, geo.size.height)
+        let handleH: CGFloat = 30
+        let topReserved = max(geo.safeAreaInsets.top + 52, 60)
+        let bottomReserved = max(geo.safeAreaInsets.bottom + (session.engine.mode == .auto ? 196 : 162), 170)
+        let maxBoxH = max(130, min(screenH * 0.62, screenH - topReserved - bottomReserved - handleH))
 
         let baseW = screenW * CGFloat(settings.overlayWidthFrac)
         let boxW = max(210, min(screenW - 16, baseW + resizeDelta.width))
         let baseH = CGFloat(settings.overlayHeight)
-        let boxH = max(110, min(screenH * 0.62, baseH + resizeDelta.height))
-        let handleH: CGFloat = 30
+        let boxH = max(110, min(maxBoxH, baseH + resizeDelta.height))
         let totalH = boxH + handleH
 
         let minX = boxW / 2 + 8
-        let maxX = screenW - boxW / 2 - 8
-        let minY = max(geo.safeAreaInsets.top + 52, 60) + totalH / 2
-        let maxY = screenH - max(geo.safeAreaInsets.bottom + 155, 170) - totalH / 2
+        let maxX = max(minX, screenW - boxW / 2 - 8)
+        let minY = topReserved + totalH / 2
+        let maxY = max(minY, screenH - bottomReserved - totalH / 2)
 
         let rawX = screenW * CGFloat(settings.overlayCenterX) + dragDelta.width
         let rawY = screenH * CGFloat(settings.overlayCenterY) + dragDelta.height
@@ -298,12 +304,12 @@ struct CameraPrompterView: View {
                             .onChanged { value in
                                 resizeDelta = value.translation
                                 let w = max(210, min(screenW - 16, baseW + value.translation.width))
-                                let h = max(110, min(screenH * 0.62, baseH + value.translation.height))
+                                let h = max(110, min(maxBoxH, baseH + value.translation.height))
                                 syncCanvasSize(CGSize(width: w.rounded(), height: h.rounded()))
                             }
                             .onEnded { value in
                                 let w = max(210, min(screenW - 16, baseW + value.translation.width))
-                                let h = max(110, min(screenH * 0.62, baseH + value.translation.height))
+                                let h = max(110, min(maxBoxH, baseH + value.translation.height))
                                 settings.overlayWidthFrac = Double(w / screenW)
                                 settings.overlayHeight = Double(h)
                                 resizeDelta = .zero
@@ -422,6 +428,8 @@ struct CameraPrompterView: View {
                     .background(.black.opacity(0.55), in: Capsule())
                 }
                 .buttonStyle(.plain)
+                .disabled(session.recorder.isSaving)
+                .opacity(session.recorder.isSaving ? 0.45 : 1)
 
                 Button {
                     session.showSettings = true
@@ -637,6 +645,9 @@ struct CameraPrompterView: View {
         if session.recorder.isRecording {
             UIImpactFeedbackGenerator(style: .medium).impactOccurred()
             session.recorder.stopRecording(saveToPhotos: true)
+            if session.engine.mode == .auto && !session.engine.isPaused {
+                session.engine.setPaused(true)
+            }
             return
         }
         if countdownRemaining > 0 {

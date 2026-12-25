@@ -33,6 +33,7 @@ struct PrompterFrame {
     var currentPoint: Int
 
     var indicator: Indicator
+    var showCornerIndicator: Bool = true
     var progress: Double
     var toast: String?
     var toastAlpha: CGFloat
@@ -45,6 +46,12 @@ enum PrompterRenderer {
     static let green = CGColor(red: 0.19, green: 0.82, blue: 0.35, alpha: 1)
     static let cyan = CGColor(red: 0.25, green: 0.78, blue: 0.96, alpha: 1)
     static let orange = CGColor(red: 1, green: 0.58, blue: 0.0, alpha: 1)
+    private static let colorSpace = CGColorSpaceCreateDeviceRGB()
+    private static let topFadeGradient: CGGradient? = CGGradient(
+        colorsSpace: colorSpace,
+        colors: [background, CGColor(red: 0, green: 0, blue: 0, alpha: 0)] as CFArray,
+        locations: [0, 1]
+    )
 
     static func white(_ a: CGFloat) -> CGColor { CGColor(red: 1, green: 1, blue: 1, alpha: a) }
 
@@ -140,9 +147,7 @@ enum PrompterRenderer {
     }
 
     private static func fadeTop(_ ctx: CGContext, from y0: CGFloat, to y1: CGFloat, width: CGFloat) {
-        let space = CGColorSpaceCreateDeviceRGB()
-        let colors = [background, CGColor(red: 0, green: 0, blue: 0, alpha: 0)] as CFArray
-        guard let g = CGGradient(colorsSpace: space, colors: colors, locations: [0, 1]) else { return }
+        guard let g = topFadeGradient else { return }
         ctx.saveGState()
         ctx.clip(to: CGRect(x: 0, y: y0, width: width, height: y1 - y0))
         ctx.drawLinearGradient(g, start: CGPoint(x: 0, y: y0), end: CGPoint(x: 0, y: y1), options: [])
@@ -224,24 +229,26 @@ enum PrompterRenderer {
             ctx.fill(CGRect(x: 0, y: H - 3, width: W * CGFloat(min(1, f.progress)), height: 3))
         }
 
-        let center = CGPoint(x: W - 18, y: H - 18)
-        let r: CGFloat = 4.5
-        var color: CGColor
-        switch f.indicator {
-        case .listening(let level):
-            let on = min(1, max(0, CGFloat(level)))
-            color = CGColor(red: 0.42 - 0.23 * on, green: 0.42 + 0.40 * on, blue: 0.42 - 0.07 * on, alpha: 0.9)
-        case .adLib: color = cyan
-        case .paused: color = white(0.45)
-        case .tilt, .auto: color = accent
-        case .problem: color = orange
-        }
-        ctx.setFillColor(color)
-        if f.indicator == .paused {
-            ctx.fill(CGRect(x: center.x - 4.5, y: center.y - 5, width: 3, height: 10))
-            ctx.fill(CGRect(x: center.x + 1.5, y: center.y - 5, width: 3, height: 10))
-        } else {
-            ctx.fillEllipse(in: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
+        if f.showCornerIndicator {
+            let center = CGPoint(x: W - 18, y: H - 18)
+            let r: CGFloat = 4.5
+            var color: CGColor
+            switch f.indicator {
+            case .listening(let level):
+                let on = min(1, max(0, CGFloat(level)))
+                color = CGColor(red: 0.42 - 0.23 * on, green: 0.42 + 0.40 * on, blue: 0.42 - 0.07 * on, alpha: 0.9)
+            case .adLib: color = cyan
+            case .paused: color = white(0.45)
+            case .tilt, .auto: color = accent
+            case .problem: color = orange
+            }
+            ctx.setFillColor(color)
+            if f.indicator == .paused {
+                ctx.fill(CGRect(x: center.x - 4.5, y: center.y - 5, width: 3, height: 10))
+                ctx.fill(CGRect(x: center.x + 1.5, y: center.y - 5, width: 3, height: 10))
+            } else {
+                ctx.fillEllipse(in: CGRect(x: center.x - r, y: center.y - r, width: r * 2, height: r * 2))
+            }
         }
 
         if let toast = f.toast, f.toastAlpha > 0.01 {

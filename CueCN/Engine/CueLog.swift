@@ -14,8 +14,9 @@ enum CueLog {
     }()
 
     static func write(_ message: String) {
-        let line = "\(stamp.string(from: Date())) \(message)\n"
+        let now = Date()
         queue.async {
+            let line = "\(stamp.string(from: now)) \(message)\n"
             guard let url, let data = line.data(using: .utf8) else { return }
             if let h = try? FileHandle(forWritingTo: url) {
                 let size = (try? h.seekToEnd()) ?? 0

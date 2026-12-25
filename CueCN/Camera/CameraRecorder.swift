@@ -77,7 +77,20 @@ final class CameraRecorder: NSObject {
     private(set) var saveToast: String?
 
     @ObservationIgnored let session = AVCaptureSession()
-    @ObservationIgnored var onAudioSampleBuffer: ((CMSampleBuffer) -> Void)?
+    @ObservationIgnored private let audioHandlerLock = NSLock()
+    @ObservationIgnored private var _onAudioSampleBuffer: ((CMSampleBuffer) -> Void)?
+    @ObservationIgnored var onAudioSampleBuffer: ((CMSampleBuffer) -> Void)? {
+        get {
+            audioHandlerLock.lock()
+            defer { audioHandlerLock.unlock() }
+            return _onAudioSampleBuffer
+        }
+        set {
+            audioHandlerLock.lock()
+            _onAudioSampleBuffer = newValue
+            audioHandlerLock.unlock()
+        }
+    }
 
     @ObservationIgnored private let sessionQueue = DispatchQueue(label: "cuecn.camera.session", qos: .userInitiated)
     @ObservationIgnored private let sampleQueue = DispatchQueue(label: "cuecn.camera.samples", qos: .userInteractive)
@@ -97,10 +110,12 @@ final class CameraRecorder: NSObject {
     @ObservationIgnored private var audioWriterInput: AVAssetWriterInput?
     @ObservationIgnored private var writingActive = false
     @ObservationIgnored private var writerSessionStarted = false
+    @ObservationIgnored private var lastVideoPTS: CMTime = .invalid
     @ObservationIgnored private var activeOutputURL: URL?
     @ObservationIgnored private var latestVideoSize: (width: Int, height: Int)?
     @ObservationIgnored private var latestAudioSampleRate: Double = 48000
     @ObservationIgnored private var latestAudioChannels: Int = 1
+    @ObservationIgnored private var activeAppliedFPS: Int32 = 60
 
     @ObservationIgnored private var recordStartTime: CFTimeInterval = 0
     @ObservationIgnored private var durationTimer: Timer?
@@ -306,7 +321,11 @@ final class CameraRecorder: NSObject {
     // MARK: - Recording (Crash-Proof Hardware Bitrate AVAssetWriter → Photos Library)
 
     func startRecording() {
-        guard !isRecording, !startingRecording, isRunning else { return }
+        guard !isRecording, !startingRecording, isRunning, shouldBeRunning else { return }
+        if let freeBytes = Self.availableDiskBytes(), freeBytes < 250_000_000 {
+            errorMessage = "手机剩余空间不足（低于 250MB），请先清理空间再录制 4K 视频"
+            return
+        }
         startingRecording = true
         let quality = currentQuality
         let codec = currentCodec
@@ -316,6 +335,10 @@ final class CameraRecorder: NSObject {
 
         sampleQueue.async { [weak self] in
             guard let self else { return }
+            guard self.shouldBeRunning else {
+                DispatchQueue.main.async { self.startingRecording = false }
+                return
+            }
             do {
                 let assetWriter = try AVAssetWriter(outputURL: url, fileType: .mov)
 
@@ -349,6 +372,7 @@ final class CameraRecorder: NSObject {
                 self.audioWriterInput = aInput
                 self.activeOutputURL = url
                 self.writerSessionStarted = false
+                self.lastVideoPTS = .invalid
                 self.writingActive = true
 
                 let usedCodec = (vSettings[AVVideoCodecKey] as? String) ?? codec.avCodec.rawValue
@@ -356,6 +380,20 @@ final class CameraRecorder: NSObject {
 
                 DispatchQueue.main.async {
                     self.startingRecording = false
+                    guard self.shouldBeRunning else {
+                        // View closed or interrupted while writer was spinning up — clean up safely.
+                        self.sampleQueue.async {
+                            self.writingActive = false
+                            self.writer?.cancelWriting()
+                            self.writer = nil
+                            self.videoWriterInput = nil
+                            self.audioWriterInput = nil
+                            self.activeOutputURL = nil
+                            self.writerSessionStarted = false
+                            try? FileManager.default.removeItem(at: url)
+                        }
+                        return
+                    }
                     self.isRecording = true
                     self.activeCodecLabel = codecTag
                     self.recordingSeconds = 0
@@ -379,6 +417,12 @@ final class CameraRecorder: NSObject {
         }
     }
 
+    private static func availableDiskBytes() -> Int64? {
+        let home = URL(fileURLWithPath: NSHomeDirectory())
+        let values = try? home.resourceValues(forKeys: [.volumeAvailableCapacityForImportantUsageKey])
+        return values?.volumeAvailableCapacityForImportantUsage
+    }
+
     private func safeVideoSettings(for writer: AVAssetWriter, preferredCodec: CameraCodec, quality: CameraQuality) -> [String: Any]? {
         let supported = videoOutput.availableVideoCodecTypesForAssetWriter(writingTo: .mov)
 
@@ -399,7 +443,8 @@ final class CameraRecorder: NSObject {
             ? preferredCodec.avCodec
             : (supported.contains(.hevc) ? .hevc : .h264)
         let is4K = max(w, h) >= 3000
-        let bitrate = is4K ? (quality.fps >= 60 ? 48_000_000 : 32_000_000) : 16_000_000
+        let effectiveFPS = max(24, Int(activeAppliedFPS))
+        let bitrate = is4K ? (effectiveFPS >= 60 ? 48_000_000 : 32_000_000) : 16_000_000
 
         let manual: [String: Any] = [
             AVVideoCodecKey: chosenCodec.rawValue,
@@ -407,7 +452,7 @@ final class CameraRecorder: NSObject {
             AVVideoHeightKey: h,
             AVVideoCompressionPropertiesKey: [
                 AVVideoAverageBitRateKey: bitrate,
-                AVVideoExpectedSourceFrameRateKey: Int(quality.fps),
+                AVVideoExpectedSourceFrameRateKey: effectiveFPS,
             ],
         ]
         if writer.canApply(outputSettings: manual, forMediaType: .video) {
@@ -729,6 +774,7 @@ final class CameraRecorder: NSObject {
                     let frameDur = CMTime(value: 1, timescale: CMTimeScale(tfps))
                     device.activeVideoMinFrameDuration = frameDur
                     device.activeVideoMaxFrameDuration = frameDur
+                    activeAppliedFPS = tfps
                     if device.isFocusModeSupported(.continuousAutoFocus) {
                         device.focusMode = .continuousAutoFocus
                     }
@@ -787,11 +833,17 @@ extension CameraRecorder: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptur
             return
         }
         guard w.status == .writing, let vIn = videoWriterInput else { return }
+        let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
+        guard pts.isValid else { return }
         if !writerSessionStarted {
-            let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
-            guard pts.isValid else { return }
             w.startSession(atSourceTime: pts)
             writerSessionStarted = true
+            lastVideoPTS = pts
+        } else if lastVideoPTS.isValid && CMTimeCompare(pts, lastVideoPTS) <= 0 {
+            // Skip rare duplicate or non-monotonic frame timestamps during thermal/interruption jitter.
+            return
+        } else {
+            lastVideoPTS = pts
         }
         if vIn.isReadyForMoreMediaData {
             vIn.append(sampleBuffer)

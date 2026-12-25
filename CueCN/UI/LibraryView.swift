@@ -71,7 +71,8 @@ struct LibraryView: View {
                     }
                 }
                 .onDelete { offsets in
-                    let ids = offsets.map { store.sorted[$0].id }
+                    let current = store.sorted
+                    let ids = offsets.compactMap { current.indices.contains($0) ? current[$0].id : nil }
                     store.delete(ids)
                 }
             }

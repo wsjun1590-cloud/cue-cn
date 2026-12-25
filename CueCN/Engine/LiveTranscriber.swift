@@ -14,11 +14,14 @@ final class LiveTranscriber {
     var onTokens: (([String]) -> Void)?
     /// Hypothesis restarted from zero. Main thread.
     var onReset: (() -> Void)?
+    /// Fired on MainActor if the underlying SpeechAnalyzer stream exits unexpectedly (e.g. after a phone call).
+    var onEnded: (() -> Void)?
 
     private var language: SpeechLanguage = .chinese
     private var transcriber: SpeechTranscriber?
     private var analyzer: SpeechAnalyzer?
     private var resultsTask: Task<Void, Never>?
+    private var stoppedManually = false
 
     private let lock = NSLock()
     private var continuation: AsyncStream<AnalyzerInput>.Continuation?
@@ -58,6 +61,7 @@ final class LiveTranscriber {
 
         transcriber = t
         analyzer = a
+        stoppedManually = false
         lock.withLock {
             continuation = cont
             analyzerFormat = format
@@ -70,6 +74,8 @@ final class LiveTranscriber {
                     self?.handle(text: String(result.text.characters), range: result.range, isFinal: result.isFinal)
                 }
             } catch {}
+            guard let self, !self.stoppedManually else { return }
+            self.onEnded?()
         }
         try await a.start(inputSequence: stream)
     }
@@ -123,6 +129,7 @@ final class LiveTranscriber {
     }
 
     func stop() {
+        stoppedManually = true
         lock.lock()
         continuation?.finish()
         continuation = nil

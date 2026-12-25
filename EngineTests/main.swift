@@ -387,6 +387,72 @@ do {
     }
     print("  Case D resume on next sentence: unlocked after \(resumedD) chars")
     check(resumedD > 0 && resumedD <= 6, "Case D: Failed to resume next sentence (\(resumedD))")
+
+    // Case E: Mid-sentence ad-lib then restart from the BEGINNING of that sentence (delta < 0)
+    let a5 = SpeechAligner(doc: doc)
+    var hyp5: [String] = []
+    for w in 0..<midPoint {
+        hyp5.append(contentsOf: doc.tokens[doc.words[w].tokenRange])
+        a5.update(hypothesis: hyp5)
+    }
+    let lockedPos5 = a5.position
+    for tok in TextNormalizer.tokens("哎呀这句我顺便多说一句大家平时一定遇到过", chineseNumbers: true) {
+        hyp5.append(tok)
+        a5.update(hypothesis: hyp5)
+    }
+    check(a5.position == lockedPos5 && a5.isAdLibbing, "Case E: Must hold before sentence restart (\(lockedPos5) -> \(a5.position))")
+    var resumedE = -1
+    var cntE = 0
+    for w in s3Start..<midPoint {
+        let toks = doc.tokens[doc.words[w].tokenRange]
+        guard !toks.isEmpty else { continue }
+        hyp5.append(contentsOf: toks)
+        cntE += toks.count
+        a5.update(hypothesis: hyp5)
+        if !a5.isAdLibbing && abs(a5.wordPosition - (w + 1)) <= 1 {
+            resumedE = cntE
+            break
+        }
+    }
+    print("  Case E (ad-lib → restart earlier sentence): locked=\(lockedPos5) unlocked after \(resumedE) chars")
+    check(resumedE > 0 && resumedE <= 7, "Case E: Failed to re-anchor on earlier sentence (\(resumedE))")
+
+    // Case F: Ad-lib spanning a recognizer utterance recycle (`newUtterance()`), then resume
+    let a6 = SpeechAligner(doc: doc)
+    var hyp6: [String] = []
+    for w in 0..<s2Start {
+        hyp6.append(contentsOf: doc.tokens[doc.words[w].tokenRange])
+        a6.update(hypothesis: hyp6)
+    }
+    let lockedPos6 = a6.position
+    for tok in TextNormalizer.tokens("我先聊两句别的大家听个乐子", chineseNumbers: true) {
+        hyp6.append(tok)
+        a6.update(hypothesis: hyp6)
+    }
+    check(a6.isAdLibbing && a6.position == lockedPos6, "Case F: Must enter ad-lib before utterance recycle")
+    // Simulate iOS recognizer rolling over to a fresh utterance mid ad-lib
+    a6.newUtterance()
+    hyp6 = []
+    for tok in TextNormalizer.tokens("另外提醒一下拍视频记得关掉自动降帧不然暗光会发糊", chineseNumbers: true) {
+        hyp6.append(tok)
+        a6.update(hypothesis: hyp6)
+    }
+    check(a6.isAdLibbing && a6.position == lockedPos6, "Case F: Must stay locked across utterance recycle (\(lockedPos6) -> \(a6.position))")
+    var resumedF = -1
+    var cntF = 0
+    for w in s2Start..<min(s3Start, s2Start + 10) {
+        let toks = doc.tokens[doc.words[w].tokenRange]
+        guard !toks.isEmpty else { continue }
+        hyp6.append(contentsOf: toks)
+        cntF += toks.count
+        a6.update(hypothesis: hyp6)
+        if !a6.isAdLibbing && abs(a6.wordPosition - (w + 1)) <= 1 {
+            resumedF = cntF
+            break
+        }
+    }
+    print("  Case F (ad-lib across utterance recycle): locked=\(lockedPos6) unlocked after \(resumedF) chars")
+    check(resumedF > 0 && resumedF <= 6, "Case F: Failed to resume after utterance recycle (\(resumedF))")
 }
 
 // MARK: - 4. Chinese Voice Commands & In-Script Guard

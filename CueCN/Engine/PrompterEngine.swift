@@ -109,8 +109,8 @@ final class PrompterEngine {
             guard let self else { return }
             self.level = l > self.level ? self.level * 0.3 + l * 0.7 : self.level * 0.85 + l * 0.15
             // Tripod filming is often 1–1.5m away, so use sensitive voice-activity thresholds.
-            if l > 0.22 { self.lastHeard = CACurrentMediaTime() }
-            if l > 0.12 { self.lastVoice = CACurrentMediaTime() }
+            if l > 0.18 { self.lastHeard = CACurrentMediaTime() }
+            if l > 0.08 { self.lastVoice = CACurrentMediaTime() }
         }
         follower.onStatus = { [weak self] status in
             guard let self else { return }
@@ -274,6 +274,7 @@ final class PrompterEngine {
         isPaused = paused
         if !paused {
             aligner.move(toToken: doc.tokenIndex(forWord: Int(position)), hypothesisCount: hypCount)
+            isAdLibbing = false
             tilt.recenter()
         }
         pip.refreshControls()
@@ -310,6 +311,8 @@ final class PrompterEngine {
     func endDrag() {
         dragging = false
         aligner.move(toToken: doc.tokenIndex(forWord: Int(position)), hypothesisCount: hypCount)
+        isAdLibbing = false
+        dirty = true
     }
 
     // MARK: - Voice
@@ -318,14 +321,14 @@ final class PrompterEngine {
         hypCount = hyp.count
 
         let now = CACurrentMediaTime()
-        // Only suppress stray single-token hallucinations in prolonged true silence;
-        // never drop real multi-word/multi-char phrases spoken calmly from tripod distance.
-        if now - lastVoice > 3.5 && (hyp.count - hypCount0) <= 1 {
+        // Only suppress a solitary stray filler/particle hallucination in dead room silence;
+        // never drop real content speech spoken softly from tripod distance.
+        if level < 0.05 && now - lastVoice > 4.0 && (hyp.count - hypCount0) == 1,
+           let lastTok = hyp.last,
+           TextNormalizer.fillers.contains(lastTok) || TextNormalizer.stopwords.contains(lastTok) {
             hypCount0 = hyp.count
             commandBase = hyp.count
             pending = nil
-            aligner.move(toToken: aligner.position, hypothesisCount: hyp.count)
-            pointTracker.set(pointTracker.current, hypothesisCount: hyp.count)
             return
         }
         hypCount0 = hyp.count
@@ -450,6 +453,7 @@ final class PrompterEngine {
         settings.mode = mode
         follower.setRecognizing(mode == .voice)
         aligner.move(toToken: doc.tokenIndex(forWord: Int(position)), hypothesisCount: hypCount)
+        isAdLibbing = false
         updateTilt()
         dirty = true
     }
@@ -640,6 +644,7 @@ final class PrompterEngine {
                 if tiltWasMoving && !tilt.isActive {
                     tiltWasMoving = false
                     aligner.move(toToken: doc.tokenIndex(forWord: Int(position)), hypothesisCount: hypCount)
+                    isAdLibbing = false
                 }
             }
             position = min(total, max(0, position))
@@ -780,6 +785,7 @@ final class PrompterEngine {
             pinnedFontSize: g.pinnedFont,
             currentPoint: currentPoint,
             indicator: indicator,
+            showCornerIndicator: customCanvasSize == nil,
             progress: pointsLayout == .only ? 0 : position / total,
             toast: toastText,
             toastAlpha: toastAlpha

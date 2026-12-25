@@ -78,6 +78,7 @@ final class ScriptStore {
     private(set) var scripts: [Script] = []
 
     @ObservationIgnored private var saveWork: DispatchWorkItem?
+    @ObservationIgnored private let ioQueue = DispatchQueue(label: "cuecn.store.io", qos: .utility)
     @ObservationIgnored private let url: URL = {
         let dir = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask)[0]
         return dir.appendingPathComponent("scripts.json")
@@ -127,7 +128,7 @@ final class ScriptStore {
 
     private func write(_ scripts: [Script]) {
         let url = self.url
-        DispatchQueue.global(qos: .utility).async {
+        ioQueue.async {
             if let data = try? JSONEncoder().encode(scripts) {
                 try? data.write(to: url, options: .atomic)
             }
@@ -149,19 +150,19 @@ extension Script {
     static let welcome = Script(
         title: "欢迎使用灵动提词（点我试拍）",
         body: """
-        兄弟们，这就是专为你定制的苹果原相机悬浮提词器，完全免费、不限文稿数量、也不压缩原相机画质。
+        欢迎使用灵动提词，完全免费、不限文稿数量，支持内置 4K 60帧原生相机直拍与苹果原相机画中画两种方式，都不压缩画质。
 
-        现在直接开口念这段话试试看：在语音跟读模式下，你念到哪一句，文字就会自动跟到哪一句；停下来喘口气它会等你，中间忘词重来它也会跟着往回跳。
+        现在直接开口念这段话试试看：在语音跟读模式下，你说完当前句才会往下翻；中途停顿或随性即兴加词，提词框会亮起青灯稳稳停在原地，等你念回正文或跳过一句，四五个字就能自动续跟。
 
-        你也可以随时切到匀速滚屏，直接在底部点选「慢、中、快」三档语速，以及「小、中、大」三档字体大小；滚屏过程中点击画布就能随时暂停。
+        你也可以随时切到匀速滚屏，直接在底部切换「慢、中、快」三档语速，以及「小、中、大、特」四档字号；轻点提词区随时暂停，拖动顶部把手还能把提词框自由移到屏幕正中或贴近镜头的位置。
 
-        准备开拍时，点右下角「悬浮提词」，把黑色窄条拖到屏幕最顶部紧贴前置摄像头的位置，然后打开 iPhone 原相机直接录 4K 60fps 就行了！
+        准备开拍时，直接点底部红色按钮录 4K 成片直存相册，或点顶部「画中画」配合苹果原相机录制！
         """,
         points: """
-        原相机悬浮提词不损画质
-        语音跟读：停顿等待、跳句追上、重读回退
-        字体三档 + 滚速三档一键切换
-        把悬浮窄条贴在灵动岛正下方录制
+        内置 4K 原画质相机，提词框任意拖动居中
+        语音跟读：说完才翻、即兴加词锁位、跳句自动追上
+        字号四档 + 滚速三档一键切换，轻点随时暂停
+        支持随时切回画中画配合苹果原相机
         """
     )
 }
