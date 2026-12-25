@@ -46,7 +46,13 @@ final class ScriptDocument {
     private static let sentenceEndChars: Set<Character> = [".", "!", "?", "。", "！", "？"]
 
     init(text: String) {
-        let isCN = TextNormalizer.containsCJK(text)
+        // Strip invisible zero-width / BOM Unicode scalars BEFORE grapheme clustering
+        // (ZWJ/ZWNJ attach to preceding Characters in Swift if filtered at Character level).
+        let cleanText = String(text.unicodeScalars.filter { s in
+            let v = s.value
+            return v != 0x200B && v != 0x200C && v != 0x200D && v != 0xFEFF
+        })
+        let isCN = TextNormalizer.containsCJK(cleanText)
         self.isChinese = isCN
 
         var words: [Word] = []
@@ -94,11 +100,7 @@ final class ScriptDocument {
             emitWord(buf)
         }
 
-        for ch in text {
-            // Strip invisible zero-width / BOM characters often copied from WeChat or Feishu.
-            if ch == "\u{200B}" || ch == "\u{200C}" || ch == "\u{200D}" || ch == "\u{FEFF}" {
-                continue
-            }
+        for ch in cleanText {
             if ch == "\n" || ch == "\r" || ch == "\u{2028}" || ch == "\u{2029}" {
                 flushASCII()
                 if !pendingPrefix.isEmpty { emitWord("") }
