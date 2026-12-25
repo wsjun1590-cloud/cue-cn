@@ -1,8 +1,16 @@
 import Foundation
 
 /// Keeps track of where you are in the script from what the recognizer hears.
-/// Uses weighted Smith–Waterman local alignment with Chinese pinyin homophone forgiveness
-/// and English phonetic/fuzzy spelling forgiveness.
+///
+/// Built for real Chinese/English teleprompting with spontaneous ad-libbing:
+/// - Weighted Smith–Waterman local alignment with Chinese polyphone/pinyin homophone forgiveness
+///   and English phonetic/fuzzy spelling forgiveness.
+/// - Tracks content-token matches (`C`) separately from stopwords so everyday filler chatter
+///   ("就是/这个/所以/其实") can never trigger false advances.
+/// - Explicit Ad-Lib Hold state (`isAdLibbing`): when the speaker goes off-script to improvise,
+///   the prompter locks cleanly in place and raises the re-anchor bar so stray shared keywords
+///   don't cause premature jumps; once the speaker resumes the matching script line (even after
+///   skipping ahead), it re-anchors within 4–5 characters (~0.7–0.9s) and resumes smoothly.
 final class SpeechAligner {
 
     struct Tuning {
@@ -21,8 +29,13 @@ final class SpeechAligner {
 
     /// Index of the next token to read.
     private(set) var position: Int = 0
+    /// True while the speaker appears to be improvising off-script and the prompter is holding position.
+    private(set) var isAdLibbing: Bool = false
+
     private var hypBase = 0
     private var lastMatchCount = 0
+    private var lastSeenUsableCount = 0
+    private var consecutiveMisses = 0
     private(set) var lastScore: Float = 0
     private(set) var heardTokens: [Int] = []
     private var pendingJump: Int?
@@ -31,11 +44,11 @@ final class SpeechAligner {
         self.doc = doc
         if doc.isChinese {
             // Chinese has ~1.8x more tokens per sentence than English; look ~3 sentences ahead
-            // so skipping 1–3 sentences catches up within 3–4 spoken characters (~0.6s).
-            tuning.tailLength = 14
+            // so skipping 1–3 sentences catches up within 4–5 spoken characters (~0.8s).
+            tuning.tailLength = 16
             tuning.behind = 60
             tuning.ahead = 160
-            tuning.lostAfterTokens = 6
+            tuning.lostAfterTokens = 8
         }
     }
 
@@ -45,13 +58,19 @@ final class SpeechAligner {
         position = min(max(0, t), doc.tokens.count)
         hypBase = hypothesisCount
         lastMatchCount = 0
+        lastSeenUsableCount = 0
+        consecutiveMisses = 0
+        isAdLibbing = false
         pendingJump = nil
     }
 
     func newUtterance() {
         hypBase = 0
         lastMatchCount = 0
+        lastSeenUsableCount = 0
         pendingJump = nil
+        // Preserve `isAdLibbing` across utterance recycles so long ad-libs stay safely locked
+        // until the speaker genuinely re-anchors on the script.
     }
 
     /// Feed the recognizer's full current hypothesis. Returns true when the place changed.
@@ -60,14 +79,23 @@ final class SpeechAligner {
         guard !doc.tokens.isEmpty, hypothesis.count > hypBase else { return false }
         let usable = hypothesis[hypBase...].filter { !TextNormalizer.fillers.contains($0) }
         guard !usable.isEmpty else { return false }
+
+        let newlySpoken = max(0, usable.count - lastSeenUsableCount)
+        lastSeenUsableCount = usable.count
+
         let tail = Array(usable.suffix(tuning.tailLength))
         let spoken = tail.map { SpokenToken(text: $0, phonetic: TextNormalizer.phonetic($0), isCJK: TextNormalizer.isCJKToken($0)) }
 
+        // Enter ad-lib hold after enough consecutive unmatched tokens (4 CJK chars / 3 EN words).
+        let adLibTrigger = doc.isChinese ? 4 : 3
+        let prospectiveMisses = consecutiveMisses + newlySpoken
+        let effectiveAdLib = isAdLibbing || (prospectiveMisses >= adLibTrigger && usable.count - lastMatchCount >= adLibTrigger)
+
         let lo = max(0, position - tuning.behind)
         let hi = min(doc.tokens.count, position + tuning.ahead)
-        let local = align(spoken, lo: lo, hi: hi, strict: false)
+        let local = align(spoken, lo: lo, hi: hi, strict: false, adLib: effectiveAdLib)
         var best = local.normal
-        if let single = local.single, single.adjusted > (best?.adjusted ?? -.infinity) {
+        if !effectiveAdLib, let single = local.single, single.adjusted > (best?.adjusted ?? -.infinity) {
             if pendingJump == single.next {
                 best = single
             } else {
@@ -77,25 +105,52 @@ final class SpeechAligner {
             pendingJump = nil
         }
 
-        if best == nil, usable.count - lastMatchCount >= tuning.lostAfterTokens, tail.count >= 4 {
+        // Far re-anchor search (for skipping 3+ sentences or jumping far ahead after ad-libbing).
+        if best == nil, usable.count - lastMatchCount >= tuning.lostAfterTokens, tail.count >= (doc.isChinese ? 6 : 4) {
             for c in doc.candidates(for: tail, limit: 12) {
                 let clo = max(0, c - 4)
-                let chi = min(doc.tokens.count, c + tail.count + 14)
+                let chi = min(doc.tokens.count, c + tail.count + 16)
                 if clo >= lo && chi <= hi { continue }
-                if let r = align(spoken, lo: clo, hi: chi, strict: true).normal,
+                if let r = align(spoken, lo: clo, hi: chi, strict: true, adLib: effectiveAdLib).normal,
                    r.adjusted > (best?.adjusted ?? -.infinity) {
                     best = r
                 }
             }
         }
 
-        guard let found = best else { return false }
+        guard let found = best else {
+            consecutiveMisses = prospectiveMisses
+            if consecutiveMisses >= adLibTrigger {
+                isAdLibbing = true
+            }
+            return false
+        }
+
+        let delta = found.next - position
+        if delta < 0 && delta >= -2 {
+            // Tiny recognizer jitter near current spot — don't move, and don't enter ad-lib if still matching tightly.
+            if found.rowBack == 0 && found.matches >= 2 {
+                lastMatchCount = usable.count
+                consecutiveMisses = 0
+            }
+            return false
+        }
+        if delta == 0 {
+            if found.rowBack == 0 && found.matches >= 2 {
+                lastMatchCount = usable.count
+                consecutiveMisses = 0
+            } else {
+                consecutiveMisses = prospectiveMisses
+                if consecutiveMisses >= adLibTrigger { isAdLibbing = true }
+            }
+            return false
+        }
+
         if found.single { pendingJump = nil }
         lastMatchCount = usable.count
         lastScore = found.score
-        let delta = found.next - position
-        if delta < 0 && delta >= -2 { return false }
-        if delta == 0 { return false }
+        consecutiveMisses = 0
+        isAdLibbing = false
         position = found.next
         heardTokens = found.heard
         return true
@@ -113,8 +168,10 @@ final class SpeechAligner {
         let next: Int
         let score: Float
         let matches: Int
+        let contentMatches: Int
         let recent: Float
         let adjusted: Float
+        let rowBack: Int
         var single = false
         var heard: [Int] = []
         var cell = 0
@@ -127,7 +184,6 @@ final class SpeechAligner {
         var isMatch: Bool { self == .match || self == .mergedSpoken || self == .mergedScript }
     }
 
-    /// How alike two tokens are, by exact match, Chinese pinyin homophone, or English sound/spelling.
     private static func alike(_ a: String, _ ap: String, _ b: String, _ bp: String) -> Float {
         if a == b { return 1 }
         if (a == "两" && b == "二") || (a == "二" && b == "两") { return 0.9 }
@@ -177,19 +233,21 @@ final class SpeechAligner {
         return TextNormalizer.editSimilarity(s.text, merged) >= 0.8 ? 0.7 : 0
     }
 
-    private func align(_ spoken: [SpokenToken], lo: Int, hi: Int, strict: Bool) -> (normal: Candidate?, single: Candidate?) {
+    private func align(_ spoken: [SpokenToken], lo: Int, hi: Int, strict: Bool, adLib: Bool) -> (normal: Candidate?, single: Candidate?) {
         let m = spoken.count
         let L = hi - lo
         guard m > 0, L > 0 else { return (nil, nil) }
         let w = L + 1
         var H = [Float](repeating: 0, count: (m + 1) * w)
         var M = [Int16](repeating: 0, count: (m + 1) * w)
+        // Number of matched non-stopword (content) tokens along the path.
+        var C = [Int16](repeating: 0, count: (m + 1) * w)
         var R = [Float](repeating: 0, count: (m + 1) * w)
         var S = [Int32](repeating: -1, count: (m + 1) * w)
         var O = [Step](repeating: .start, count: (m + 1) * w)
         var P = [Int16](repeating: 0, count: (m + 1) * w)
         var K = [Int16](repeating: 0, count: (m + 1) * w)
-        let recentFrom = m - 3
+        let recentFrom = m - (doc.isChinese ? 4 : 3)
         let tn = tuning
 
         let merged: [SpokenToken?] = (0..<m).map { k in
@@ -211,18 +269,27 @@ final class SpeechAligner {
                 let left = H[row + j - 1] - (doc.isStopword[ti] ? tn.gapScriptStopword : tn.gapScript)
                 var best: Float = 0
                 var matches: Int16 = 0
+                var content: Int16 = 0
                 var recent: Float = 0
                 var start: Int32 = -1
                 var op = Step.start
                 if diag > best {
                     best = diag
-                    matches = M[prev + j - 1] + (sim > 0 ? 1 : 0)
-                    recent = R[prev + j - 1] + (sim > 0 && i > recentFrom ? diagScore : 0)
-                    start = S[prev + j - 1] >= 0 ? S[prev + j - 1] : (sim > 0 ? Int32(ti) : -1)
-                    op = sim > 0 ? .match : .mismatch
+                    let isMatch = sim > 0
+                    matches = M[prev + j - 1] + (isMatch ? 1 : 0)
+                    content = C[prev + j - 1] + (isMatch && !doc.isStopword[ti] ? 1 : 0)
+                    recent = R[prev + j - 1] + (isMatch && i > recentFrom ? diagScore : 0)
+                    start = S[prev + j - 1] >= 0 ? S[prev + j - 1] : (isMatch ? Int32(ti) : -1)
+                    op = isMatch ? .match : .mismatch
                 }
-                if up > best { best = up; matches = M[prev + j]; recent = R[prev + j]; start = S[prev + j]; op = .extraSpoken }
-                if left > best { best = left; matches = M[row + j - 1]; recent = R[row + j - 1]; start = S[row + j - 1]; op = .skippedScript }
+                if up > best {
+                    best = up; matches = M[prev + j]; content = C[prev + j]
+                    recent = R[prev + j]; start = S[prev + j]; op = .extraSpoken
+                }
+                if left > best {
+                    best = left; matches = M[row + j - 1]; content = C[row + j - 1]
+                    recent = R[row + j - 1]; start = S[row + j - 1]; op = .skippedScript
+                }
                 var from = -1
                 if i >= 2, let mg = merged[i - 1] {
                     let sim2 = mergedSpokenSimilarity(mg, ti)
@@ -232,6 +299,7 @@ final class SpeechAligner {
                         if H[src] + gain > best {
                             best = H[src] + gain; op = .mergedSpoken; from = src
                             matches = M[src] + 1
+                            content = C[src] + (doc.isStopword[ti] ? 0 : 1)
                             recent = R[src] + (i > recentFrom ? gain : 0)
                             start = S[src] >= 0 ? S[src] : Int32(ti)
                         }
@@ -245,6 +313,7 @@ final class SpeechAligner {
                         if H[src] + gain > best {
                             best = H[src] + gain; op = .mergedScript; from = src
                             matches = M[src] + 1
+                            content = C[src] + 1
                             recent = R[src] + (i > recentFrom ? gain : 0)
                             start = S[src] >= 0 ? S[src] : Int32(ti - 1)
                         }
@@ -268,6 +337,7 @@ final class SpeechAligner {
                 }
                 H[row + j] = best
                 M[row + j] = matches
+                C[row + j] = content
                 R[row + j] = recent
                 S[row + j] = start
             }
@@ -280,11 +350,16 @@ final class SpeechAligner {
             }
             return TextNormalizer.stopwords.contains(s.text) || s.text.count < 4 ? 0.25 : 0.7
         }
-        let endings: [(Int, Float)] = [
-            (0, 0),
-            (1, unexplainedCost(m - 1)),
-            (2, m >= 2 ? unexplainedCost(m - 1) + unexplainedCost(m - 2) : 0),
-        ]
+        // When ad-libbing, require the very latest spoken word/char (or at most 1 trailing slip)
+        // to be on the script — prevents stale words from several seconds ago triggering a false jump.
+        let endings: [(Int, Float)] = adLib
+            ? [(0, 0), (1, unexplainedCost(m - 1))]
+            : [
+                (0, 0),
+                (1, unexplainedCost(m - 1)),
+                (2, m >= 2 ? unexplainedCost(m - 1) + unexplainedCost(m - 2) : 0),
+            ]
+
         var result: Candidate? = nil
         var singleResult: Candidate? = nil
         for j in 1...L {
@@ -295,27 +370,39 @@ final class SpeechAligner {
                 guard O[idx].isMatch else { continue }
                 let score = H[idx] - penalty
                 let matches = Int(M[idx])
+                let contentMatches = Int(C[idx])
                 let recent = R[idx]
                 let st = Int(S[idx])
                 let atSentenceStart = st >= 0 && (doc.sentenceStartTokens.contains(st) || doc.sentenceStartTokens.contains(st - 1))
-                let recentNeeded: Float = delta > 14 || delta < -2 ? 1.0 : (delta <= 3 ? 0.4 : 0.75)
+
+                let recentNeeded: Float
+                if adLib && doc.isChinese {
+                    recentNeeded = delta > 20 || delta < -2 ? 1.65 : 1.35
+                } else if adLib {
+                    recentNeeded = 1.15
+                } else {
+                    recentNeeded = delta > 14 || delta < -2 ? 1.0 : (delta <= 3 ? 0.4 : 0.75)
+                }
+
                 let normal = (delta == 0 || recent >= recentNeeded)
-                    && passes(score: score, matches: matches, delta: delta, strict: strict, sentenceStart: atSentenceStart)
-                let singleWordJump = !strict && matches >= 1 && delta >= 2 && delta <= 12 && recent >= 0.8
+                    && passes(score: score, matches: matches, contentMatches: contentMatches,
+                              delta: delta, strict: strict, adLib: adLib, sentenceStart: atSentenceStart, rowBack: rowBack)
+                let singleWordJump = !strict && !adLib && matches >= 1 && delta >= 2 && delta <= 12 && recent >= 0.8
                     && isDistinctiveNearPosition(next - 1)
                 guard score > 0, normal || singleWordJump else { continue }
                 let tentative = !normal || (delta > 3 && K[idx] >= 2 && P[idx] <= 1)
-                if tentative && (strict || rowBack > 0) { continue }
+                if tentative && (strict || adLib || rowBack > 0) { continue }
                 let adjusted = score
                     - 0.008 * Float(max(0, delta - 6))
                     - 0.02 * Float(max(0, -delta))
                 if !tentative {
                     if adjusted > (result?.adjusted ?? -.infinity) {
-                        result = Candidate(next: next, score: score, matches: matches, recent: recent, adjusted: adjusted, cell: idx)
+                        result = Candidate(next: next, score: score, matches: matches, contentMatches: contentMatches,
+                                           recent: recent, adjusted: adjusted, rowBack: rowBack, cell: idx)
                     }
                 } else if adjusted > (singleResult?.adjusted ?? -.infinity) {
-                    singleResult = Candidate(next: next, score: score, matches: matches, recent: recent, adjusted: adjusted,
-                                             single: true, cell: idx)
+                    singleResult = Candidate(next: next, score: score, matches: matches, contentMatches: contentMatches,
+                                             recent: recent, adjusted: adjusted, rowBack: rowBack, single: true, cell: idx)
                 }
             }
         }
@@ -344,8 +431,6 @@ final class SpeechAligner {
     private func isDistinctiveNearPosition(_ t: Int) -> Bool {
         guard t >= 0, t < doc.tokens.count, doc.weights[t] >= 0.8 else { return false }
         let word = doc.tokens[t]
-        // For Chinese, require >=2 matched characters to jump ahead so a single stray syllable
-        // never prematurely flips the page ("不说不翻"). Only long English words qualify alone.
         guard !TextNormalizer.isCJKToken(word), word.count >= 5 else { return false }
         let lo = max(0, position - 10), hi = min(doc.tokens.count, position + 40)
         var n = 0
@@ -353,9 +438,36 @@ final class SpeechAligner {
         return n == 1
     }
 
-    private func passes(score: Float, matches: Int, delta: Int, strict: Bool, sentenceStart: Bool) -> Bool {
+    private func passes(
+        score: Float,
+        matches: Int,
+        contentMatches: Int,
+        delta: Int,
+        strict: Bool,
+        adLib: Bool,
+        sentenceStart: Bool,
+        rowBack: Int
+    ) -> Bool {
+        if doc.isChinese {
+            return passesChinese(
+                score: score,
+                matches: matches,
+                contentMatches: contentMatches,
+                delta: delta,
+                strict: strict,
+                adLib: adLib,
+                sentenceStart: sentenceStart,
+                rowBack: rowBack
+            )
+        }
         if strict {
-            return matches >= 4 && score >= 2.6
+            return matches >= 4 && contentMatches >= 2 && score >= 2.6
+        }
+        if adLib {
+            if sentenceStart && matches >= 3 && contentMatches >= 2 && score >= 2.0 {
+                return true
+            }
+            return matches >= 4 && contentMatches >= 2 && score >= 2.4
         }
         if sentenceStart && (delta < -2 || delta > 14) && matches >= 3 && score >= 1.8 {
             return true
@@ -370,6 +482,66 @@ final class SpeechAligner {
         default:
             let need = min(3.2, 2.3 + 0.005 * Float(-delta))
             return (matches >= 4 && score >= need) || (matches >= 3 && score >= need + 0.3)
+        }
+    }
+
+    /// Chinese-specific thresholds tuned so:
+    /// 1. Normal consecutive reading (`delta 1...4`) stays instantaneous (2 chars).
+    /// 2. Casual 2-char keyword overlap during an ad-lib NEVER prematurely pulls the prompter forward.
+    /// 3. Returning to the script (next line, mid-sentence, or skipping 1–3 sentences) snaps back in 4–5 chars.
+    private func passesChinese(
+        score: Float,
+        matches: Int,
+        contentMatches: Int,
+        delta: Int,
+        strict: Bool,
+        adLib: Bool,
+        sentenceStart: Bool,
+        rowBack: Int
+    ) -> Bool {
+        // Far global re-anchor (beyond +/- local window): require solid multi-char phrase.
+        if strict {
+            return rowBack == 0 && matches >= 6 && contentMatches >= 4 && score >= 4.2
+        }
+
+        // Ad-lib hold mode: stay locked until the speaker clearly speaks the matching script line.
+        if adLib {
+            if delta >= 0 && delta <= 24 {
+                if sentenceStart && rowBack == 0 && matches >= 4 && contentMatches >= 2 && score >= 2.4 {
+                    return true
+                }
+                return matches >= 4 && contentMatches >= 3 && score >= 2.7
+            }
+            if delta > 24 {
+                if sentenceStart && rowBack == 0 && matches >= 4 && contentMatches >= 3 && score >= 2.85 {
+                    return true
+                }
+                return rowBack == 0 && matches >= 5 && contentMatches >= 3 && score >= 3.3
+            }
+            // Re-reading an earlier sentence after ad-libbing
+            return rowBack == 0 && matches >= 5 && contentMatches >= 3 && score >= 3.4
+        }
+
+        // Normal following mode:
+        if sentenceStart && (delta < -2 || delta > 14) && matches >= 4 && contentMatches >= 2 && score >= 2.35 {
+            return true
+        }
+        switch delta {
+        case -2...4:
+            // Smooth character-by-character tracking right at the current spot
+            return matches >= 2 && score >= 1.05
+        case 5...14:
+            // Prevent a single stray 2-char keyword from yanking ahead while keeping short skips fast
+            return matches >= 3 && contentMatches >= 2 && score >= 1.95
+        case 15...:
+            // Skipping 1–3 sentences cleanly within 4–5 spoken characters
+            let need = min(3.4, 2.35 + 0.008 * Float(delta - 14))
+            return matches >= 4 && contentMatches >= 2 && score >= need
+        case -8 ..< -2:
+            return matches >= 4 && contentMatches >= 2 && score >= 2.3
+        default:
+            let need = min(3.8, 2.7 + 0.005 * Float(-delta))
+            return matches >= 4 && contentMatches >= 3 && score >= need
         }
     }
 }

@@ -19,6 +19,7 @@ final class PrompterEngine {
     private(set) var isFloating = false
     private(set) var canFloat = false
     private(set) var hearing = false
+    private(set) var isAdLibbing = false
     private(set) var problem: String?
     private(set) var progressPercent = 0
     private(set) var currentPoint = 0
@@ -351,21 +352,28 @@ final class PrompterEngine {
             currentPoint = pointTracker.current
             dirty = true
         }
-        if pointsLayout != .only, aligner.update(hypothesis: hyp) {
-            let old = position
-            position = Double(aligner.wordPosition)
-            lastAdvanceAt = now
-            follower.updateContext(near: Int(position))
-            let maxStep: Double = doc.isChinese ? 8 : 4
-            if position > old && position - old <= maxStep {
-                advances.append((now, position))
-            } else {
-                advances.removeAll()
+        if pointsLayout != .only {
+            let moved = aligner.update(hypothesis: hyp)
+            if isAdLibbing != aligner.isAdLibbing {
+                isAdLibbing = aligner.isAdLibbing
+                dirty = true
             }
-            advances.removeAll { now - $0.t > 5 }
-            spoken.clear(from: Int(position))
-            for t in aligner.heardTokens { spoken.mark(doc.wordIndex(forToken: t), now: now) }
-            dirty = true
+            if moved {
+                let old = position
+                position = Double(aligner.wordPosition)
+                lastAdvanceAt = now
+                follower.updateContext(near: Int(position))
+                let maxStep: Double = doc.isChinese ? 8 : 4
+                if position > old && position - old <= maxStep {
+                    advances.append((now, position))
+                } else {
+                    advances.removeAll()
+                }
+                advances.removeAll { now - $0.t > 5 }
+                spoken.clear(from: Int(position))
+                for t in aligner.heardTokens { spoken.mark(doc.wordIndex(forToken: t), now: now) }
+                dirty = true
+            }
         }
     }
 
@@ -418,6 +426,7 @@ final class PrompterEngine {
             spoken.clear(from: 0)
         }
         aligner.move(toToken: doc.tokenIndex(forWord: clamped), hypothesisCount: hypCount)
+        isAdLibbing = false
         follower.updateContext(near: clamped)
         if let label { showToast(label) }
         dirty = true
@@ -731,7 +740,14 @@ final class PrompterEngine {
             indicator = .paused
         } else {
             switch mode {
-            case .voice: indicator = listening ? .listening(glow) : .problem
+            case .voice:
+                if !listening {
+                    indicator = .problem
+                } else if isAdLibbing {
+                    indicator = .adLib
+                } else {
+                    indicator = .listening(glow)
+                }
             case .tilt: indicator = .tilt
             case .auto: indicator = .auto
             }

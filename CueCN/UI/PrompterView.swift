@@ -379,7 +379,9 @@ private struct PrompterScreen: View {
         if engine.problem != nil && engine.mode == .voice { return .orange }
         if engine.isPaused { return .gray }
         switch engine.mode {
-        case .voice: return engine.hearing ? .green : .green.opacity(0.55)
+        case .voice:
+            if engine.isAdLibbing { return .cyan }
+            return engine.hearing ? .green : .green.opacity(0.55)
         case .tilt, .auto: return .cueAccent
         }
     }
@@ -394,7 +396,9 @@ private struct PrompterScreen: View {
         }
         if engine.isPaused { return "已暂停 · 轻点画布或右下角继续" }
         switch engine.mode {
-        case .voice: return engine.hearing ? "语音跟读中 · 轻点画布可暂停" : "开口即跟读 · 点「悬浮提词」切原相机开拍"
+        case .voice:
+            if engine.isAdLibbing { return "即兴发挥中 · 停在当前位，念回对应句自动续跟" }
+            return engine.hearing ? "语音跟读中 · 轻点画布可暂停" : "开口即跟读 · 点「悬浮提词」切原相机开拍"
         case .tilt: return "倾斜手机滚动 · 轻点画布可暂停"
         case .auto: return "匀速滚屏（\(settings.scrollSpeedPreset.subtitle)）· 轻点画布可暂停"
         }

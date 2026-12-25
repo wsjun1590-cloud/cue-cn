@@ -703,6 +703,7 @@ struct CameraPrompterView: View {
     private var statusDotColor: Color {
         if session.engine.isPaused { return .gray }
         if session.engine.mode == .voice {
+            if session.engine.isAdLibbing { return .cyan }
             return session.engine.hearing ? .green : .green.opacity(0.6)
         }
         return .cueAccent
@@ -711,6 +712,7 @@ struct CameraPrompterView: View {
     private var handleStatusText: String {
         if session.engine.isPaused { return "已暂停 · 点字继续 · 拖此栏移动" }
         if session.engine.mode == .voice {
+            if session.engine.isAdLibbing { return "即兴加词中 · 念回正文自动续跟" }
             return session.engine.hearing ? "语音跟读中 · 拖此栏移动" : "开口即跟读 · 拖此栏移动"
         }
         return "匀速滚屏 · 点字暂停 · 拖此栏移动"

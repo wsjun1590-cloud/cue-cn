@@ -5,6 +5,7 @@ import Foundation
 struct PrompterFrame {
     enum Indicator: Equatable {
         case listening(Float)
+        case adLib
         case paused
         case tilt
         case auto
@@ -42,6 +43,7 @@ enum PrompterRenderer {
     static let background = CGColor(red: 0, green: 0, blue: 0, alpha: 1)
     static let accent = CGColor(red: 1, green: 0.78, blue: 0.16, alpha: 1)
     static let green = CGColor(red: 0.19, green: 0.82, blue: 0.35, alpha: 1)
+    static let cyan = CGColor(red: 0.25, green: 0.78, blue: 0.96, alpha: 1)
     static let orange = CGColor(red: 1, green: 0.58, blue: 0.0, alpha: 1)
 
     static func white(_ a: CGFloat) -> CGColor { CGColor(red: 1, green: 1, blue: 1, alpha: a) }
@@ -229,6 +231,7 @@ enum PrompterRenderer {
         case .listening(let level):
             let on = min(1, max(0, CGFloat(level)))
             color = CGColor(red: 0.42 - 0.23 * on, green: 0.42 + 0.40 * on, blue: 0.42 - 0.07 * on, alpha: 0.9)
+        case .adLib: color = cyan
         case .paused: color = white(0.45)
         case .tilt, .auto: color = accent
         case .problem: color = orange

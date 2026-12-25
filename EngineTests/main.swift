@@ -236,6 +236,123 @@ do {
     check(caughtAfterChars > 0 && caughtAfterChars <= 6, "Sentence skip catch-up too slow: \(caughtAfterChars)")
 }
 
+// MARK: - 3d. Rigorous Spontaneous Ad-Lib Tests ("随性加词不动，念到对应句再动")
+
+print("\n== Spontaneous Ad-Lib Hold & Re-Anchor ==")
+do {
+    let doc = ScriptDocument(text: chineseScript)
+
+    // Case A: Short ad-lib containing a 2-char spoiler keyword from the NEXT sentence ("华尔街"/"研报"/"财报")
+    let s2Start = doc.sentenceStarts[2] // "你想啊，过去华尔街和国内大机构..."
+    let s3Start = doc.sentenceStarts[3] // "现在当头部机构都在同一分钟..."
+    let a1 = SpeechAligner(doc: doc)
+    var hyp1: [String] = []
+    for w in 0..<s2Start {
+        hyp1.append(contentsOf: doc.tokens[doc.words[w].tokenRange])
+        a1.update(hypothesis: hyp1)
+    }
+    let lockedPos1 = a1.position
+    // Improvise with spoiler 2-char keywords that appear in upcoming sentences
+    let adLib1 = TextNormalizer.tokens("顺便插一句啊我前两天跟个朋友聊天他说华尔街那边看财报效率确实高但是大家别急", chineseNumbers: true)
+    for tok in adLib1 {
+        hyp1.append(tok)
+        a1.update(hypothesis: hyp1)
+    }
+    print("  Case A (ad-lib with spoiler 2-char keywords): locked=\(lockedPos1) after=\(a1.position) adLib=\(a1.isAdLibbing)")
+    check(a1.position == lockedPos1, "Case A: Must hold position during ad-lib with 2-char spoilers (\(lockedPos1) -> \(a1.position))")
+    check(a1.isAdLibbing, "Case A: Should enter ad-lib hold state")
+
+    // Resume reading sentence 2 -> must unlock and catch up within <= 6 chars
+    var resumedA = -1
+    var cntA = 0
+    for w in s2Start..<min(s3Start, s2Start + 10) {
+        let toks = doc.tokens[doc.words[w].tokenRange]
+        guard !toks.isEmpty else { continue }
+        hyp1.append(contentsOf: toks)
+        cntA += toks.count
+        a1.update(hypothesis: hyp1)
+        if !a1.isAdLibbing && abs(a1.wordPosition - (w + 1)) <= 1 {
+            resumedA = cntA
+            break
+        }
+    }
+    print("  Case A resume on next sentence: unlocked after \(resumedA) chars")
+    check(resumedA > 0 && resumedA <= 6, "Case A: Re-anchor too slow (\(resumedA))")
+
+    // Case B: Long 65-char improvisation with multiple topic words from far later ("模型/市场/共识/独立"),
+    // then skip sentence 2 and jump straight into sentence 3
+    let a2 = SpeechAligner(doc: doc)
+    var hyp2: [String] = []
+    for w in 0..<s2Start {
+        hyp2.append(contentsOf: doc.tokens[doc.words[w].tokenRange])
+        a2.update(hypothesis: hyp2)
+    }
+    let lockedPos2 = a2.position
+    let longAdLib = TextNormalizer.tokens(
+        "我多聊两句这个背景其实我自己平时看市场行情也发现很多模型给出来的结论都差不多大家很容易形成共识但真正能赚钱的还是得靠你独立去琢磨不要人云亦云行了扯远了咱们说回正题",
+        chineseNumbers: true
+    )
+    var driftedDuringLong = false
+    for tok in longAdLib {
+        hyp2.append(tok)
+        a2.update(hypothesis: hyp2)
+        if a2.position != lockedPos2 { driftedDuringLong = true }
+    }
+    print("  Case B (65-char ad-lib with topic overlap): locked=\(lockedPos2) after=\(a2.position) drifted=\(driftedDuringLong)")
+    check(!driftedDuringLong && a2.position == lockedPos2, "Case B: Drifted during long ad-lib (\(lockedPos2) -> \(a2.position))")
+
+    // Now skip sentence 2 and jump directly to sentence 3 ("现在当头部机构都在同一分钟...")
+    let s4Start = doc.sentenceStarts[4]
+    var resumedB = -1
+    var cntB = 0
+    for w in s3Start..<min(s4Start, s3Start + 12) {
+        let toks = doc.tokens[doc.words[w].tokenRange]
+        guard !toks.isEmpty else { continue }
+        hyp2.append(contentsOf: toks)
+        cntB += toks.count
+        a2.update(hypothesis: hyp2)
+        if !a2.isAdLibbing && abs(a2.wordPosition - (w + 1)) <= 1 {
+            resumedB = cntB
+            break
+        }
+    }
+    print("  Case B resume after skipping 1 sentence: unlocked after \(resumedB) chars")
+    check(resumedB > 0 && resumedB <= 7, "Case B: Failed to re-anchor onto sentence 3 (\(resumedB))")
+
+    // Case C: Mid-sentence ad-lib then resume the second half of the same sentence
+    let a3 = SpeechAligner(doc: doc)
+    var hyp3: [String] = []
+    let midPoint = s3Start + 12
+    for w in 0..<midPoint {
+        hyp3.append(contentsOf: doc.tokens[doc.words[w].tokenRange])
+        a3.update(hypothesis: hyp3)
+    }
+    let lockedPos3 = a3.position
+    let midAdLib = TextNormalizer.tokens("你想这多夸张啊以前分析师得通宵干活现在全变了", chineseNumbers: true)
+    for tok in midAdLib {
+        hyp3.append(tok)
+        a3.update(hypothesis: hyp3)
+    }
+    print("  Case C (mid-sentence ad-lib): locked=\(lockedPos3) after=\(a3.position)")
+    check(a3.position == lockedPos3, "Case C: Drifted during mid-sentence ad-lib (\(lockedPos3) -> \(a3.position))")
+
+    var resumedC = -1
+    var cntC = 0
+    for w in midPoint..<min(s4Start, midPoint + 12) {
+        let toks = doc.tokens[doc.words[w].tokenRange]
+        guard !toks.isEmpty else { continue }
+        hyp3.append(contentsOf: toks)
+        cntC += toks.count
+        a3.update(hypothesis: hyp3)
+        if !a3.isAdLibbing && abs(a3.wordPosition - (w + 1)) <= 1 {
+            resumedC = cntC
+            break
+        }
+    }
+    print("  Case C resume second half of sentence: unlocked after \(resumedC) chars")
+    check(resumedC > 0 && resumedC <= 7, "Case C: Failed to resume second half of sentence (\(resumedC))")
+}
+
 // MARK: - 4. Chinese Voice Commands & In-Script Guard
 
 print("\n== Chinese Voice Commands ==")
