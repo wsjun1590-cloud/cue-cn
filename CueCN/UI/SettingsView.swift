@@ -67,18 +67,18 @@ struct SettingsView: View {
                          : "关闭后仅跟踪你的朗读进度，不响应口令。若 iPhone 未下载离线中文听写包，可先在「设置→通用→键盘」启用听写，或关闭离线限制。")
                 }
 
-                Section("字体大小（3 档）与排版") {
+                Section("字体大小（4 档）与排版") {
                     Picker("字号档位", selection: Binding(
                         get: { settings.fontSizePreset },
                         set: { settings.fontSizePreset = $0 }
                     )) {
                         ForEach(FontSizePreset.allCases) { preset in
-                            Text("\(preset.title)（\(Int(preset.points))pt）").tag(preset)
+                            Text("\(preset.fullTitle) \(Int(preset.points))").tag(preset)
                         }
                     }
                     .pickerStyle(.segmented)
 
-                    SliderRow(title: "字号微调", value: $settings.fontSize, range: 16...44, step: 1) { "\(Int($0)) pt" }
+                    SliderRow(title: "字号微调", value: $settings.fontSize, range: 18...56, step: 1) { "\(Int($0)) pt" }
                     SliderRow(title: "左右边距", value: $settings.margin, range: 8...48, step: 2) { "\(Int($0))" }
                     SliderRow(title: "行距", value: $settings.lineSpacing, range: 1.05...1.8, step: 0.05) {
                         String(format: "%.2f", $0)

@@ -505,10 +505,11 @@ final class PrompterEngine {
         }
         let H = scriptSize.height
         let lineH = layout?.lineHeight ?? CGFloat(settings.fontSize) * 1.45
-        let readingY = 6 + lineH * 0.2 + H * CGFloat(settings.readingLine)
+        let readingY = 6 + lineH * 0.15 + H * CGFloat(settings.readingLine)
         let padX = min(CGFloat(settings.margin), max(10, scriptSize.width * 0.035))
+        let safeReadingY = max(4, min(readingY, max(4, H - lineH * 1.05)))
         return Geometry(size: size, scriptSize: scriptSize, pinnedRect: pinnedRect, padX: padX, scriptTop: 0,
-                        readingLineY: min(readingY, H - lineH * 1.2), pinnedFont: pinnedFont)
+                        readingLineY: safeReadingY, pinnedFont: pinnedFont)
     }
 
     private func ensureLayout(_ g: Geometry) {

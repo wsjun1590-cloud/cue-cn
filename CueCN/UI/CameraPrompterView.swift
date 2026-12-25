@@ -342,7 +342,7 @@ struct CameraPrompterView: View {
                 HStack(spacing: 4) {
                     Text(session.recorder.activeFormatLabel)
                         .font(.caption2.weight(.bold).monospacedDigit())
-                    Text(settings.cameraCodec.title)
+                    Text(session.recorder.activeCodecLabel)
                         .font(.caption2.weight(.semibold))
                         .foregroundStyle(Color.cueAccent)
                 }
@@ -438,45 +438,59 @@ struct CameraPrompterView: View {
                 }
             }
 
-            // Quick 3-level Font Size + Voice/Constant mode (+ 3-level Speed when Constant)
-            HStack(spacing: 6) {
-                HStack(spacing: 3) {
-                    CameraPill(title: "语音", icon: "waveform", selected: session.engine.mode == .voice) {
-                        settings.mode = .voice
-                        session.engine.mode = .voice
-                    }
-                    CameraPill(title: "匀速", icon: "arrow.down.to.line", selected: session.engine.mode == .auto) {
-                        settings.mode = .auto
-                        session.engine.mode = .auto
-                    }
-                }
-                .padding(3)
-                .background(.black.opacity(0.55), in: Capsule())
-
-                Spacer(minLength: 4)
-
-                // Font 3 levels: 小 / 中 / 大
-                CameraPresetBar(
-                    prefix: "字",
-                    items: FontSizePreset.allCases.map { ($0, $0.title) },
-                    selection: Binding(
-                        get: { settings.fontSizePreset },
-                        set: {
-                            settings.fontSizePreset = $0
-                            session.engine.refreshNow()
+            // Quick 4-level Font Size (小/中/大/特) + Voice/Constant mode (+ 3-level Speed row when Constant)
+            VStack(spacing: 6) {
+                HStack(spacing: 6) {
+                    HStack(spacing: 3) {
+                        CameraPill(title: "语音", icon: "waveform", selected: session.engine.mode == .voice) {
+                            settings.mode = .voice
+                            session.engine.mode = .voice
                         }
-                    )
-                )
+                        CameraPill(title: "匀速", icon: "arrow.down.to.line", selected: session.engine.mode == .auto) {
+                            settings.mode = .auto
+                            session.engine.mode = .auto
+                        }
+                    }
+                    .padding(3)
+                    .background(.black.opacity(0.55), in: Capsule())
 
-                if session.engine.mode == .auto {
+                    Spacer(minLength: 4)
+
+                    // Font 4 levels: 小 / 中 / 大 / 特
                     CameraPresetBar(
-                        prefix: "速",
-                        items: ScrollSpeedPreset.allCases.map { ($0, $0.title) },
+                        prefix: "字",
+                        items: FontSizePreset.allCases.map { ($0, $0.title) },
                         selection: Binding(
-                            get: { settings.scrollSpeedPreset },
-                            set: { settings.scrollSpeedPreset = $0 }
+                            get: { settings.fontSizePreset },
+                            set: {
+                                settings.fontSizePreset = $0
+                                session.engine.refreshNow()
+                            }
                         )
                     )
+                }
+
+                if session.engine.mode == .auto {
+                    HStack(spacing: 8) {
+                        Text("滚屏速度")
+                            .font(.caption2.weight(.semibold))
+                            .foregroundStyle(.white.opacity(0.75))
+                        Spacer()
+                        CameraPresetBar(
+                            prefix: "",
+                            items: ScrollSpeedPreset.allCases.map { ($0, $0.title) },
+                            selection: Binding(
+                                get: { settings.scrollSpeedPreset },
+                                set: { settings.scrollSpeedPreset = $0 }
+                            )
+                        )
+                        Text(settings.scrollSpeedPreset.subtitle)
+                            .font(.caption2.monospacedDigit())
+                            .foregroundStyle(.white.opacity(0.75))
+                    }
+                    .padding(.horizontal, 10)
+                    .padding(.vertical, 4)
+                    .background(.black.opacity(0.5), in: Capsule())
                 }
             }
 
@@ -761,10 +775,12 @@ private struct CameraPresetBar<T: Hashable>: View {
 
     var body: some View {
         HStack(spacing: 2) {
-            Text(prefix)
-                .font(.caption2.weight(.semibold))
-                .foregroundStyle(.white.opacity(0.65))
-                .padding(.leading, 5)
+            if !prefix.isEmpty {
+                Text(prefix)
+                    .font(.caption2.weight(.semibold))
+                    .foregroundStyle(.white.opacity(0.65))
+                    .padding(.leading, 5)
+            }
             ForEach(Array(items.enumerated()), id: \.offset) { _, item in
                 let isSelected = selection == item.0
                 Button {

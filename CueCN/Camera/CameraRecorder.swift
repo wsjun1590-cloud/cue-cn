@@ -55,11 +55,12 @@ enum CameraCodec: String, CaseIterable, Identifiable, Codable {
 
 /// Native hardware 4K 60fps Rec.709 SDR camera engine with unified single-microphone audio output.
 ///
-/// Why AVAssetWriter + AVCaptureVideoDataOutput + AVCaptureAudioDataOutput:
-/// - Writes Apple's exact hardware-recommended bitrate/profile (native ISP, optical stabilization,
-///   Rec.709 SDR, HDR explicitly OFF) straight to Photos Library with zero re-encoding.
-/// - Feeds the exact same live audio `CMSampleBuffer` directly to `SpeechFollower` simultaneously,
-///   completely eliminating microphone contention during Voice Scroll.
+/// Crash-proof recording design:
+/// - Always checks `availableVideoCodecTypesForAssetWriter(writingTo:)` before querying
+///   `recommendedVideoSettings(forVideoCodecType:...)` (passing an unsupported codec like H.264
+///   at 4K 60fps throws an uncatchable ObjC `NSInvalidArgumentException`).
+/// - Always validates both video and audio output settings with `AVAssetWriter.canApply(outputSettings:forMediaType:)`
+///   and falls back cleanly to explicit hardware-safe settings derived from the live pixel/audio buffers.
 @Observable
 final class CameraRecorder: NSObject {
 
@@ -68,6 +69,7 @@ final class CameraRecorder: NSObject {
     private(set) var isFrontCamera = true
     private(set) var recordingSeconds: TimeInterval = 0
     private(set) var activeFormatLabel = "4K 60 · SDR"
+    private(set) var activeCodecLabel = "HEVC"
     private(set) var zoomFactor: CGFloat = 1.0
     private(set) var maxZoomFactor: CGFloat = 5.0
     private(set) var errorMessage: String?
@@ -86,13 +88,17 @@ final class CameraRecorder: NSObject {
     @ObservationIgnored private var audioInput: AVCaptureDeviceInput?
     @ObservationIgnored private var configured = false
 
-    // AssetWriter state (accessed strictly on sampleQueue)
+    // AssetWriter & live format state (accessed strictly on sampleQueue)
     @ObservationIgnored private var writer: AVAssetWriter?
     @ObservationIgnored private var videoWriterInput: AVAssetWriterInput?
     @ObservationIgnored private var audioWriterInput: AVAssetWriterInput?
     @ObservationIgnored private var writingActive = false
     @ObservationIgnored private var writerSessionStarted = false
     @ObservationIgnored private var activeOutputURL: URL?
+    @ObservationIgnored private var latestVideoSize: (width: Int, height: Int)?
+    @ObservationIgnored private var latestAudioSampleRate: Double = 48000
+    @ObservationIgnored private var latestAudioChannels: Int = 1
+
     @ObservationIgnored private var recordStartTime: CFTimeInterval = 0
     @ObservationIgnored private var durationTimer: Timer?
     @ObservationIgnored private var startingRecording = false
@@ -173,6 +179,16 @@ final class CameraRecorder: NSObject {
     func setCodec(_ codec: CameraCodec) {
         guard !isRecording else { return }
         currentCodec = codec
+        sessionQueue.async { [weak self] in
+            guard let self else { return }
+            let supported = self.videoOutput.availableVideoCodecTypesForAssetWriter(writingTo: .mov)
+            let label = supported.contains(codec.avCodec)
+                ? codec.title
+                : (supported.contains(.hevc) ? "HEVC" : "H.264")
+            DispatchQueue.main.async {
+                self.activeCodecLabel = label
+            }
+        }
     }
 
     func setMirrorFront(_ mirror: Bool) {
@@ -220,7 +236,7 @@ final class CameraRecorder: NSObject {
         }
     }
 
-    // MARK: - Recording (Native Hardware Bitrate AVAssetWriter → Photos Library)
+    // MARK: - Recording (Crash-Proof Hardware Bitrate AVAssetWriter → Photos Library)
 
     func startRecording() {
         guard !isRecording, !startingRecording, isRunning else { return }
@@ -236,36 +252,29 @@ final class CameraRecorder: NSObject {
             do {
                 let assetWriter = try AVAssetWriter(outputURL: url, fileType: .mov)
 
-                // Use Apple's hardware-recommended bitrate & Rec.709 profile for the chosen codec.
-                var vSettings = self.videoOutput.recommendedVideoSettings(
-                    forVideoCodecType: codec.avCodec,
-                    assetWriterOutputFileType: .mov
-                ) ?? self.videoOutput.recommendedVideoSettingsForAssetWriter(writingTo: .mov) ?? [:]
-
-                // Ensure explicit Rec.709 SDR color tagging so Windows/Jianying/Douyin match iPhone display.
-                if vSettings[AVVideoColorPropertiesKey] == nil {
-                    vSettings[AVVideoColorPropertiesKey] = [
-                        AVVideoColorPrimariesKey: AVVideoColorPrimaries_ITU_R_709_2,
-                        AVVideoTransferFunctionKey: AVVideoTransferFunction_ITU_R_709_2,
-                        AVVideoYCbCrMatrixKey: AVVideoYCbCrMatrix_ITU_R_709_2,
-                    ]
+                guard let vSettings = self.safeVideoSettings(for: assetWriter, preferredCodec: codec, quality: quality) else {
+                    throw NSError(domain: "CueCN.Camera", code: 10, userInfo: [NSLocalizedDescriptionKey: "当前画面规格暂无法初始化编码器，请重试"])
                 }
 
                 let vInput = AVAssetWriterInput(mediaType: .video, outputSettings: vSettings)
                 vInput.expectsMediaDataInRealTime = true
-
-                let aSettings = self.audioOutput.recommendedAudioSettingsForAssetWriter(writingTo: .mov)
-                let aInput = AVAssetWriterInput(mediaType: .audio, outputSettings: aSettings)
-                aInput.expectsMediaDataInRealTime = true
-
-                guard assetWriter.canAdd(vInput), assetWriter.canAdd(aInput) else {
-                    throw NSError(domain: "CueCN.Camera", code: 10, userInfo: [NSLocalizedDescriptionKey: "无法初始化硬件录像编码器"])
+                guard assetWriter.canAdd(vInput) else {
+                    throw NSError(domain: "CueCN.Camera", code: 11, userInfo: [NSLocalizedDescriptionKey: "无法挂载视频录像轨"])
                 }
                 assetWriter.add(vInput)
-                assetWriter.add(aInput)
+
+                var aInput: AVAssetWriterInput? = nil
+                if self.audioInput != nil, let aSettings = self.safeAudioSettings(for: assetWriter) {
+                    let candidate = AVAssetWriterInput(mediaType: .audio, outputSettings: aSettings)
+                    candidate.expectsMediaDataInRealTime = true
+                    if assetWriter.canAdd(candidate) {
+                        assetWriter.add(candidate)
+                        aInput = candidate
+                    }
+                }
 
                 guard assetWriter.startWriting() else {
-                    throw assetWriter.error ?? NSError(domain: "CueCN.Camera", code: 11, userInfo: [NSLocalizedDescriptionKey: "录像启动失败"])
+                    throw assetWriter.error ?? NSError(domain: "CueCN.Camera", code: 12, userInfo: [NSLocalizedDescriptionKey: "录像写入器启动失败"])
                 }
 
                 self.writer = assetWriter
@@ -275,9 +284,13 @@ final class CameraRecorder: NSObject {
                 self.writerSessionStarted = false
                 self.writingActive = true
 
+                let usedCodec = (vSettings[AVVideoCodecKey] as? String) ?? codec.avCodec.rawValue
+                let codecTag = usedCodec == AVVideoCodecType.hevc.rawValue ? "HEVC" : "H.264"
+
                 DispatchQueue.main.async {
                     self.startingRecording = false
                     self.isRecording = true
+                    self.activeCodecLabel = codecTag
                     self.recordingSeconds = 0
                     self.recordStartTime = CACurrentMediaTime()
                     self.errorMessage = nil
@@ -286,16 +299,117 @@ final class CameraRecorder: NSObject {
                         guard let self, self.isRecording else { return }
                         self.recordingSeconds = CACurrentMediaTime() - self.recordStartTime
                     }
-                    CueLog.write("camera record started: \(quality.title) \(codec.title)")
+                    CueLog.write("camera record started: \(quality.title) \(codecTag)")
                 }
             } catch {
                 CueLog.write("camera record start failed: \(error)")
+                try? FileManager.default.removeItem(at: url)
                 DispatchQueue.main.async {
                     self.startingRecording = false
                     self.errorMessage = "启动录像失败：\(error.localizedDescription)"
                 }
             }
         }
+    }
+
+    /// Builds verified video settings guaranteed not to throw NSInvalidArgumentException.
+    /// Priority:
+    /// 1. Apple's recommended settings for the user's preferred codec (ONLY if listed in `availableVideoCodecTypesForAssetWriter`).
+    /// 2. Apple's default `recommendedVideoSettingsForAssetWriter(writingTo: .mov)` (e.g. native HEVC for 4K 60fps).
+    /// 3. Explicit clean manual settings matching the live `CVPixelBuffer` dimensions.
+    private func safeVideoSettings(for writer: AVAssetWriter, preferredCodec: CameraCodec, quality: CameraQuality) -> [String: Any]? {
+        let supported = videoOutput.availableVideoCodecTypesForAssetWriter(writingTo: .mov)
+
+        // Candidate 1: User-selected codec (guarded by `supported.contains` so AVFoundation never throws)
+        if supported.contains(preferredCodec.avCodec),
+           let rec = videoOutput.recommendedVideoSettings(forVideoCodecType: preferredCodec.avCodec, assetWriterOutputFileType: .mov),
+           let fitted = alignDimensionsIfNeeded(rec, writer: writer) {
+            return fitted
+        }
+
+        // Candidate 2: Apple's native default recommended settings for current capture format
+        if let recDefault = videoOutput.recommendedVideoSettingsForAssetWriter(writingTo: .mov),
+           let fitted = alignDimensionsIfNeeded(recDefault, writer: writer) {
+            return fitted
+        }
+
+        // Candidate 3: Explicit manual fallback using live pixel buffer dimensions
+        let w = latestVideoSize?.width ?? Int(quality.height) // portrait rotated: 2160 x 3840
+        let h = latestVideoSize?.height ?? Int(quality.width)
+        let chosenCodec: AVVideoCodecType = supported.contains(preferredCodec.avCodec)
+            ? preferredCodec.avCodec
+            : (supported.contains(.hevc) ? .hevc : .h264)
+        let is4K = max(w, h) >= 3000
+        let bitrate = is4K ? (quality.fps >= 60 ? 48_000_000 : 32_000_000) : 16_000_000
+
+        let manual: [String: Any] = [
+            AVVideoCodecKey: chosenCodec.rawValue,
+            AVVideoWidthKey: w,
+            AVVideoHeightKey: h,
+            AVVideoCompressionPropertiesKey: [
+                AVVideoAverageBitRateKey: bitrate,
+                AVVideoExpectedSourceFrameRateKey: Int(quality.fps),
+            ],
+        ]
+        if writer.canApply(outputSettings: manual, forMediaType: .video) {
+            return manual
+        }
+
+        let minimal: [String: Any] = [
+            AVVideoCodecKey: chosenCodec.rawValue,
+            AVVideoWidthKey: w,
+            AVVideoHeightKey: h,
+        ]
+        return writer.canApply(outputSettings: minimal, forMediaType: .video) ? minimal : nil
+    }
+
+    private func isCompleteVideoSettings(_ dict: [String: Any]) -> Bool {
+        dict[AVVideoCodecKey] != nil && dict[AVVideoWidthKey] != nil && dict[AVVideoHeightKey] != nil
+    }
+
+    /// Ensures recommended dimensions match the actual delivered pixel buffer (avoiding stretched frames
+    /// if an iOS version reports unrotated sensor dimensions while the connection rotates 90°).
+    private func alignDimensionsIfNeeded(_ dict: [String: Any], writer: AVAssetWriter) -> [String: Any]? {
+        guard isCompleteVideoSettings(dict) else { return nil }
+        if let live = latestVideoSize,
+           let rw = dict[AVVideoWidthKey] as? Int,
+           let rh = dict[AVVideoHeightKey] as? Int,
+           (rw != live.width || rh != live.height) {
+            var adjusted = dict
+            adjusted[AVVideoWidthKey] = live.width
+            adjusted[AVVideoHeightKey] = live.height
+            if writer.canApply(outputSettings: adjusted, forMediaType: .video) {
+                return adjusted
+            }
+        }
+        return writer.canApply(outputSettings: dict, forMediaType: .video) ? dict : nil
+    }
+
+    /// Builds verified AAC audio settings guaranteed not to throw NSInvalidArgumentException.
+    private func safeAudioSettings(for writer: AVAssetWriter) -> [String: Any]? {
+        if let rec = audioOutput.recommendedAudioSettingsForAssetWriter(writingTo: .mov),
+           !rec.isEmpty,
+           writer.canApply(outputSettings: rec, forMediaType: .audio) {
+            return rec
+        }
+        let sampleRate = latestAudioSampleRate > 0 ? latestAudioSampleRate : 48000
+        let channels = max(1, min(2, latestAudioChannels))
+        let manual: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: sampleRate,
+            AVNumberOfChannelsKey: channels,
+            AVEncoderBitRateKey: channels >= 2 ? 192_000 : 128_000,
+        ]
+        if writer.canApply(outputSettings: manual, forMediaType: .audio) {
+            return manual
+        }
+        let minimal: [String: Any] = [
+            AVFormatIDKey: kAudioFormatMPEG4AAC,
+            AVSampleRateKey: 44100,
+            AVNumberOfChannelsKey: 1,
+            AVEncoderBitRateKey: 128_000,
+        ]
+        return writer.canApply(outputSettings: minimal, forMediaType: .audio) ? minimal : nil
     }
 
     func stopRecording(saveToPhotos: Bool = true) {
@@ -399,7 +513,6 @@ final class CameraRecorder: NSObject {
         session.beginConfiguration()
         defer { session.commitConfiguration() }
 
-        // Use .inputPriority so we explicitly control exact 4K 60fps Rec.709 SDR format on device.
         session.sessionPreset = .inputPriority
 
         if let existing = videoInput {
@@ -436,9 +549,16 @@ final class CameraRecorder: NSObject {
 
         if !configured {
             videoOutput.alwaysDiscardsLateVideoFrames = true
-            videoOutput.videoSettings = [
-                kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
-            ]
+            let supportedPix = videoOutput.availableVideoPixelFormatTypes
+            if supportedPix.contains(kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange) {
+                videoOutput.videoSettings = [
+                    kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarVideoRange
+                ]
+            } else if supportedPix.contains(kCVPixelFormatType_420YpCbCr8BiPlanarFullRange) {
+                videoOutput.videoSettings = [
+                    kCVPixelBufferPixelFormatTypeKey as String: kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                ]
+            }
             videoOutput.setSampleBufferDelegate(self, queue: sampleQueue)
             if session.canAddOutput(videoOutput) {
                 session.addOutput(videoOutput)
@@ -472,14 +592,18 @@ final class CameraRecorder: NSObject {
         }
 
         let maxZ = min(device.activeFormat.videoMaxZoomFactor, 5.0)
+        let supportedCodecs = videoOutput.availableVideoCodecTypesForAssetWriter(writingTo: .mov)
+        let effectiveCodecLabel: String = supportedCodecs.contains(currentCodec.avCodec)
+            ? currentCodec.title
+            : (supportedCodecs.contains(.hevc) ? "HEVC" : "H.264")
         DispatchQueue.main.async {
             self.activeFormatLabel = applied
+            self.activeCodecLabel = effectiveCodecLabel
             self.zoomFactor = 1.0
             self.maxZoomFactor = maxZ
         }
     }
 
-    /// Selects the highest-fidelity native SDR (Rec.709, HDR off) format matching target 4K/1080p & FPS.
     private func applyBestSDRFormat(device: AVCaptureDevice, quality: CameraQuality) -> String {
         let targets: [(Int32, Int32, Int32, String)] = {
             switch quality {
@@ -501,7 +625,6 @@ final class CameraRecorder: NSObject {
                 guard is8Bit else { return false }
                 return fmt.videoSupportedFrameRateRanges.contains { $0.maxFrameRate >= Double(tfps) - 0.5 }
             }
-            // Prefer non-binned full readout + sRGB Rec.709 support + cinematic stabilization.
             let best = candidates.max { a, b in
                 func score(_ f: AVCaptureDevice.Format) -> Int {
                     var s = 0
@@ -547,10 +670,14 @@ final class CameraRecorder: NSObject {
 extension CameraRecorder: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptureAudioDataOutputSampleBufferDelegate {
     func captureOutput(_ output: AVCaptureOutput, didOutput sampleBuffer: CMSampleBuffer, from connection: AVCaptureConnection) {
         if output === audioOutput {
-            // 1. Always feed live mic buffer directly to SpeechFollower (zero dual-mic conflict!).
+            if let desc = CMSampleBufferGetFormatDescription(sampleBuffer),
+               let asbd = CMAudioFormatDescriptionGetStreamBasicDescription(desc)?.pointee {
+                if asbd.mSampleRate > 0 { latestAudioSampleRate = asbd.mSampleRate }
+                if asbd.mChannelsPerFrame > 0 { latestAudioChannels = Int(asbd.mChannelsPerFrame) }
+            }
+
             onAudioSampleBuffer?(sampleBuffer)
 
-            // 2. Simultaneously write native AAC audio into the movie file while recording.
             if writingActive, writerSessionStarted, let w = writer, w.status == .writing,
                let aIn = audioWriterInput, aIn.isReadyForMoreMediaData {
                 aIn.append(sampleBuffer)
@@ -558,8 +685,29 @@ extension CameraRecorder: AVCaptureVideoDataOutputSampleBufferDelegate, AVCaptur
             return
         }
 
-        // Video sample buffer
-        guard writingActive, let w = writer, w.status == .writing, let vIn = videoWriterInput else { return }
+        // Video sample buffer: track real delivered dimensions for fallback writer safety.
+        if let pb = CMSampleBufferGetImageBuffer(sampleBuffer) {
+            latestVideoSize = (CVPixelBufferGetWidth(pb), CVPixelBufferGetHeight(pb))
+        }
+
+        guard writingActive, let w = writer else { return }
+        if w.status == .failed {
+            let errMsg = w.error?.localizedDescription ?? "编码器异常中止"
+            writingActive = false
+            writer = nil
+            videoWriterInput = nil
+            audioWriterInput = nil
+            if let url = activeOutputURL { try? FileManager.default.removeItem(at: url) }
+            activeOutputURL = nil
+            DispatchQueue.main.async {
+                self.durationTimer?.invalidate()
+                self.durationTimer = nil
+                self.isRecording = false
+                self.errorMessage = "录像中断：\(errMsg)"
+            }
+            return
+        }
+        guard w.status == .writing, let vIn = videoWriterInput else { return }
         if !writerSessionStarted {
             let pts = CMSampleBufferGetPresentationTimeStamp(sampleBuffer)
             guard pts.isValid else { return }

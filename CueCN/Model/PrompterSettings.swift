@@ -25,6 +25,7 @@ enum FontSizePreset: Int, CaseIterable, Identifiable, Codable {
     case small = 0
     case medium = 1
     case large = 2
+    case extraLarge = 3
 
     var id: Int { rawValue }
 
@@ -33,21 +34,33 @@ enum FontSizePreset: Int, CaseIterable, Identifiable, Codable {
         case .small: return "小"
         case .medium: return "中"
         case .large: return "大"
+        case .extraLarge: return "特"
+        }
+    }
+
+    var fullTitle: String {
+        switch self {
+        case .small: return "小"
+        case .medium: return "中"
+        case .large: return "大"
+        case .extraLarge: return "特大"
         }
     }
 
     var points: Double {
         switch self {
-        case .small: return 18
-        case .medium: return 24
-        case .large: return 32
+        case .small: return 20
+        case .medium: return 26
+        case .large: return 34
+        case .extraLarge: return 42
         }
     }
 
     static func nearest(to points: Double) -> FontSizePreset {
-        if points <= 20.5 { return .small }
-        if points <= 27.5 { return .medium }
-        return .large
+        if points <= 23 { return .small }
+        if points <= 30 { return .medium }
+        if points <= 38 { return .large }
+        return .extraLarge
     }
 }
 
@@ -216,7 +229,7 @@ final class PrompterSettings {
         autoOpenCameraOnFloat = d.object(forKey: "autoOpenCameraOnFloat") as? Bool ?? true
         cameraShortcutName = d.string(forKey: "cameraShortcutName") ?? "打开相机"
         cameraQuality = CameraQuality(rawValue: d.string(forKey: "cameraQuality") ?? "") ?? .uhd60
-        cameraCodec = CameraCodec(rawValue: d.string(forKey: "cameraCodec") ?? "") ?? .h264
+        cameraCodec = CameraCodec(rawValue: d.string(forKey: "cameraCodec") ?? "") ?? .hevc
         mirrorFrontCamera = d.object(forKey: "mirrorFrontCamera") as? Bool ?? false
         cameraCountdown = d.object(forKey: "cameraCountdown") as? Int ?? 0
         overlayCenterX = d.object(forKey: "overlayCenterX") as? Double ?? 0.5

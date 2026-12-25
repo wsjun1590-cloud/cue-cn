@@ -443,8 +443,8 @@ private struct PresetStrip<T: Hashable>: View {
                 } label: {
                     Text(opt.1)
                         .font(.caption.weight(.bold))
-                        .frame(minWidth: 28, minHeight: 28)
-                        .padding(.horizontal, 4)
+                        .frame(minWidth: 25, minHeight: 28)
+                        .padding(.horizontal, 3)
                         .foregroundStyle(isSelected ? .black : .white)
                         .background(isSelected ? Color.white : Color.clear, in: Capsule())
                 }
