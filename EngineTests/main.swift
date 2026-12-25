@@ -44,6 +44,8 @@ check(TextNormalizer.chinesePhoneticSimilarity("行", TextNormalizer.phonetic("�
 check(TextNormalizer.chinesePhoneticSimilarity("长", TextNormalizer.phonetic("长"), "章", TextNormalizer.phonetic("章")) >= 0.8, "Polyphone 长/章")
 check(TextNormalizer.chinesePhoneticSimilarity("重", TextNormalizer.phonetic("重"), "充", TextNormalizer.phonetic("充")) >= 0.8, "Polyphone 重/充")
 check(TextNormalizer.chinesePhoneticSimilarity("蓝", TextNormalizer.phonetic("蓝"), "南", TextNormalizer.phonetic("南")) >= 0.7, "l/n tolerance 蓝/南")
+check(TextNormalizer.chinesePhoneticSimilarity("便", TextNormalizer.phonetic("便"), "想", TextNormalizer.phonetic("想")) == 0, "Unrelated initials 便/想 must not match")
+check(TextNormalizer.chinesePhoneticSimilarity("天", TextNormalizer.phonetic("天"), "前", TextNormalizer.phonetic("前")) == 0, "Unrelated initials 天/前 must not match")
 
 // MARK: - 2. Chinese Punctuation Gluing & Space Preservation
 
@@ -351,6 +353,23 @@ do {
     }
     print("  Case C resume second half of sentence: unlocked after \(resumedC) chars")
     check(resumedC > 0 && resumedC <= 7, "Case C: Failed to resume second half of sentence (\(resumedC))")
+
+    // Case D: Ad-lib starting immediately with a real literal content char from next sentence ("想")
+    let a4 = SpeechAligner(doc: doc)
+    var hyp4: [String] = []
+    for w in 0..<s2Start {
+        hyp4.append(contentsOf: doc.tokens[doc.words[w].tokenRange])
+        a4.update(hypothesis: hyp4)
+    }
+    let lockedPos4 = a4.position
+    let sneakyAdLib = TextNormalizer.tokens("我想先插一句闲话今天天气确实不错大家别着急", chineseNumbers: true)
+    for tok in sneakyAdLib {
+        hyp4.append(tok)
+        a4.update(hypothesis: hyp4)
+    }
+    print("  Case D (ad-lib starting with literal char '想' from next line): locked=\(lockedPos4) after=\(a4.position) adLib=\(a4.isAdLibbing)")
+    check(a4.position == lockedPos4, "Case D: Must not drift on single literal char at ad-lib start (\(lockedPos4) -> \(a4.position))")
+    check(a4.isAdLibbing, "Case D: Should enter ad-lib hold state")
 }
 
 // MARK: - 4. Chinese Voice Commands & In-Script Guard

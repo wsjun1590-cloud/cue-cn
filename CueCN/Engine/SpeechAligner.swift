@@ -247,6 +247,11 @@ final class SpeechAligner {
         var O = [Step](repeating: .start, count: (m + 1) * w)
         var P = [Int16](repeating: 0, count: (m + 1) * w)
         var K = [Int16](repeating: 0, count: (m + 1) * w)
+        // Track matches & extra spoken tokens strictly at/past `position` so high score from
+        // the previous sentence cannot let a single stray char at the start of an ad-lib pull ahead.
+        var AP = [Int16](repeating: 0, count: (m + 1) * w)
+        var AC = [Int16](repeating: 0, count: (m + 1) * w)
+        var AE = [Int16](repeating: 0, count: (m + 1) * w)
         let recentFrom = m - (doc.isChinese ? 4 : 3)
         let tn = tuning
 
@@ -321,19 +326,42 @@ final class SpeechAligner {
                 }
                 O[row + j] = op
                 switch op {
-                case .mergedSpoken, .mergedScript:
+                case .mergedSpoken:
+                    let isAhead = ti >= position
+                    let isContent = !doc.isStopword[ti]
                     P[row + j] = P[from] + 1; K[row + j] = K[from]
+                    AP[row + j] = AP[from] + (isAhead ? 1 : 0)
+                    AC[row + j] = AC[from] + (isAhead && isContent ? 1 : 0)
+                    AE[row + j] = isAhead ? AE[from] : 0
+                case .mergedScript:
+                    let isAhead = ti >= position
+                    P[row + j] = P[from] + 1; K[row + j] = K[from]
+                    AP[row + j] = AP[from] + (isAhead ? 1 : 0)
+                    AC[row + j] = AC[from] + (isAhead ? 1 : 0)
+                    AE[row + j] = isAhead ? AE[from] : 0
                 case .start:
                     P[row + j] = 0; K[row + j] = 0
+                    AP[row + j] = 0; AC[row + j] = 0; AE[row + j] = 0
                 case .match:
-                    P[row + j] = P[prev + j - 1] + (doc.isStopword[ti] ? 0 : 1); K[row + j] = K[prev + j - 1]
+                    let isAhead = ti >= position
+                    let isContent = !doc.isStopword[ti]
+                    P[row + j] = P[prev + j - 1] + (isContent ? 1 : 0); K[row + j] = K[prev + j - 1]
+                    AP[row + j] = AP[prev + j - 1] + (isAhead ? 1 : 0)
+                    AC[row + j] = AC[prev + j - 1] + (isAhead && isContent ? 1 : 0)
+                    AE[row + j] = isAhead ? AE[prev + j - 1] : 0
                 case .mismatch:
                     P[row + j] = P[prev + j - 1]; K[row + j] = K[prev + j - 1]
+                    AP[row + j] = AP[prev + j - 1]; AC[row + j] = AC[prev + j - 1]
+                    AE[row + j] = (lo + j >= position) ? (AE[prev + j - 1] + 1) : AE[prev + j - 1]
                 case .extraSpoken:
                     P[row + j] = P[prev + j]; K[row + j] = K[prev + j]
+                    AP[row + j] = AP[prev + j]; AC[row + j] = AC[prev + j]
+                    AE[row + j] = (lo + j >= position) ? (AE[prev + j] + 1) : AE[prev + j]
                 case .skippedScript:
                     P[row + j] = 0
                     K[row + j] = O[row + j - 1] == .skippedScript ? K[row + j - 1] + 1 : 1
+                    AP[row + j] = AP[row + j - 1]; AC[row + j] = AC[row + j - 1]
+                    AE[row + j] = AE[row + j - 1]
                 }
                 H[row + j] = best
                 M[row + j] = matches
@@ -388,9 +416,16 @@ final class SpeechAligner {
                     recentNeeded = delta > 14 || delta < -2 ? 1.0 : (delta <= 3 ? 0.4 : 0.75)
                 }
 
-                // Never let a Chinese jump over skipped script characters land solely on stopwords.
+                // Never let a Chinese jump over skipped script characters land solely on stopwords,
+                // and never advance past `position` on a single coincidental character after off-script speech
+                // or when skipping tokens across a sentence boundary.
                 let stopwordOnlySkip = doc.isChinese && delta >= 2 && K[idx] >= 1 && P[idx] == 0
-                let normal = !stopwordOnlySkip && (delta == 0 || recent >= recentNeeded)
+                let remaining = doc.tokens.count - position
+                let weakPostPosAdvance = doc.isChinese && delta > 0 && remaining >= 2 && (
+                    (AE[idx] >= 1 && (AP[idx] < 2 || AC[idx] < 1))
+                    || (delta >= 2 && doc.sentenceStartTokens.contains(position) && (AP[idx] < 2 || AC[idx] < 1))
+                )
+                let normal = !stopwordOnlySkip && !weakPostPosAdvance && (delta == 0 || recent >= recentNeeded)
                     && passes(score: score, matches: matches, contentMatches: contentMatches,
                               delta: delta, strict: strict, adLib: adLib, sentenceStart: atSentenceStart, rowBack: rowBack)
                 let singleWordJump = !strict && !adLib && matches >= 1 && delta >= 2 && delta <= 12 && recent >= 0.8
